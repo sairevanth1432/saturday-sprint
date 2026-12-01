@@ -18,7 +18,7 @@ import { rollFromPhotoToken, normRoll, validRoll, normPhone, maskPhone, hashPass
 import { readStudents, rowsFrom, importStudents, syncStudentsFile, watchStudentsFile, studentsFilePath, studentCounts, logImport } from './students.js';
 import {
   SprintError, getSprint, sprintFor, setPreviewSprint, restartPreview, getQuestions, builtinQuestions, questionTypes, maxTotal, getAttempt, attemptView, resultView, startAttempt, saveDraft, checkCode,
-  submitAttempt, finalizeExpired, sweepNeeded, setTextMarks, leaderboard, leaderboardRows, boardSprints, studentUniversity, clearBoardCache, readDraft, forgetAttempt, MARKS, RANK_RULE
+  submitAttempt, finalizeExpired, sweepNeeded, hasOwnSet, setTextMarks, leaderboard, leaderboardRows, boardSprints, studentUniversity, clearBoardCache, readDraft, forgetAttempt, MARKS, RANK_RULE
 } from './sprint.js';
 import { unitContentMap, packUnits, catalog, setContent, setHtmlContent, htmlContent, removeContent, blobEnabled, isBlobUrl, isS3Url, s3Enabled, storageKind, presignUpload, lessonIds, isSlot, isWatch, MAX_VIDEOS, typesFor, maxBytesFor, extFor, parseClientPayload, clearContentCache,
   syncContent, customCourses, courseNames, BUILTIN_COURSES, ContentError, addCourse, updateCourse, deleteCourse, addUnit, updateUnit, moveUnit, deleteUnit,
@@ -35,6 +35,7 @@ import { PhotoError, checkPhoto, saveStudentPhoto, studentPhoto, boardPhoto, req
 import { universityOf } from './universities.js';
 import { periodOf, latestPeriod, periodList } from './periods.js';
 import { journey } from './journey.js';
+import { TrackError, getTracks, saveTracks, trackOf, filterUnits, sprintIdsOf, variantId, previewTrack, setPreviewTrack } from './tracks.js';
 import { BinError, binPut, listBin, restoreItem, purgeItem } from './recycle.js';
 import { reportError, installProcessHandlers } from './alerts.js';
 
@@ -240,6 +241,8 @@ api.get('/info', async (req, res) => {
 api.get('/bootstrap', who, async (req, res) => {
   noStore(res);
   const w = req.who, sprint = await sprintFor(w);
+  // University versions (tracks.js): the topics of the student's version only (Practice follows Learn in the portal).
+  const tracks = sprint.track ? await getTracks() : null, pack = packUnits();
   const [a, prog, fb, bytes, proctor, photoAt, likeN, liked, extra] = await Promise.all([
     getAttempt(w, sprint),
     w.kind === 'student' ? one('SELECT data FROM progress WHERE roll_no = ?', w.roll_no) : null,
@@ -256,14 +259,15 @@ api.get('/bootstrap', who, async (req, res) => {
     user: w.kind === 'student' ? { kind: 'student', rollNo: w.roll_no, name: w.name, batch: w.batch, photoAt, photoUpdate: await photoUpdateDue(w.roll_no, photoAt), needsName: !String(((await one('SELECT name FROM students_master WHERE roll_no = ?', w.roll_no)) || {}).name || '').trim() }
       : { kind: 'admin', name: w.name || w.email, email: w.email, role: w.role },
     sprint: { id: sprint.id, title: sprint.title, openMs: sprint.openMs, closeMs: sprint.closeMs, durMs: sprint.durMs,
-      preview: w.kind === 'admin', leaderboard: sprint.leaderboardVisible, types: await questionTypes(sprint.id), proctor, reviewMode: await reviewMode(sprint.id), previewOf: sprint.previewOf || null },
+      preview: w.kind === 'admin', leaderboard: sprint.leaderboardVisible, types: await questionTypes(sprint.id), proctor, reviewMode: await reviewMode(sprint.id), previewOf: sprint.previewOf || null,
+      version: sprint.track ? { id: sprint.track, name: sprint.trackName || sprint.track } : null },
     violations: a && a.status === 'running' ? a.violations || 0 : 0,
     attempt: await attemptView(a, { withQuestions: !phoneBlocked(req) }),
     phoneBlocked: phoneBlocked(req),
     testFeedbackDone: !!fb,
     progress: prog ? parseJSON(prog.data, {}) : {},
     unitContent: bytes,
-    units: packUnits(),
+    units: tracks ? { ...pack, units: filterUnits(tracks, pack.units, sprint.track) } : pack,
     courses: customCourses().map((c) => ({ id: c.id, name: c.name, color: c.color })),
     nextSprint: nextSprintTopics,
     likes: { counts: likeN, mine: liked },
@@ -338,7 +342,8 @@ api.get('/leaderboard', who, async (req, res) => {
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
   // students: their own university's board; admins previewing the portal: everyone
   const university = req.who.kind === 'student' ? await studentUniversity(req.who.roll_no) : null;
-  res.json(await leaderboard(req.who.kind === 'student' ? req.who.roll_no : null, limit, { sprintId: String(req.query.sprint || ''), university }));
+  const current = req.who.kind === 'student' ? (await sprintFor(req.who)).id : '';
+  res.json(await leaderboard(req.who.kind === 'student' ? req.who.roll_no : null, limit, { sprintId: String(req.query.sprint || ''), university, current }));
 });
 
 // Interview questions per topic for the Practice "Hiring" tab (built from content/hiring-questions.json).
@@ -493,12 +498,12 @@ adm.use(requireAdmin);
 
 adm.get('/overview', async (req, res) => {
   await maybeFinalize();
-  const sprint = await getSprint();
+  const sprint = await getSprint(), ids = sprintIdsOf(sprint.id, await getTracks()); // with its university versions
   const [att, lastImport, counts, recentUsers, top] = await Promise.all([
     one(`SELECT COUNT(*) FILTER (WHERE status = 'running') AS running, COUNT(*) FILTER (WHERE status = 'submitted') AS submitted,
         AVG(total) FILTER (WHERE status = 'submitted') AS avg_total, MAX(total) AS best,
         COUNT(*) FILTER (WHERE status = 'submitted' AND text_reviewed = 0) AS pending_review
-      FROM attempts WHERE sprint_id = ? AND roll_no NOT LIKE 'ADMIN-%'`, sprint.id),
+      FROM attempts WHERE sprint_id IN (${ids.map(() => '?').join(', ')}) AND roll_no NOT LIKE 'ADMIN-%'`, ...ids),
     one('SELECT * FROM imports ORDER BY id DESC LIMIT 1'),
     studentCounts(),
     all('SELECT u.roll_no, m.name, u.created_at FROM users u JOIN students_master m ON m.roll_no = u.roll_no ORDER BY u.created_at DESC LIMIT 8'),
@@ -541,8 +546,11 @@ adm.get('/students', async (req, res) => {
   if (SP) { where.push(SP.students); p[0] = (await sprintOfPeriod(SP.id)) || p[0]; }
   if (filter === 'submitted') where.push("a.status = 'submitted'");
   if (filter === 'not_submitted') where.push("u.id IS NOT NULL AND (a.id IS NULL OR a.status != 'submitted')");
+  // the Sprint's attempt in any university version (a student has at most one of them)
+  const ids = sprintIdsOf(p[0], await getTracks());
+  p.splice(0, 1, ...ids);
   const sql = `FROM students_master m LEFT JOIN users u ON u.roll_no = m.roll_no
-    LEFT JOIN attempts a ON a.roll_no = m.roll_no AND a.sprint_id = ? LEFT JOIN progress pr ON pr.roll_no = m.roll_no
+    LEFT JOIN attempts a ON a.roll_no = m.roll_no AND a.sprint_id IN (${ids.map(() => '?').join(', ')}) LEFT JOIN progress pr ON pr.roll_no = m.roll_no
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`;
   const [cnt, rows] = await Promise.all([
     one('SELECT COUNT(*) AS n ' + sql, ...p),
@@ -751,6 +759,36 @@ adm.delete('/users/:roll', requireSuper, async (req, res) => {
   res.json({ ok: true });
 });
 
+// ---------- University versions (tracks.js): which version each university gets, which topics each version sees,
+// and the version's own Sprint test ("<sprint id>--<version>" in Sprint questions). Everyone can read; super admins edit.
+adm.get('/tracks', async (req, res) => {
+  const [cfg, sprint] = await Promise.all([getTracks(), getSprint()]);
+  const rows = await all(`SELECT university, SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END) AS active FROM students_master
+    WHERE university <> '' GROUP BY university ORDER BY university`);
+  const universities = rows.map((r) => ({ name: r.university, active: Number(r.active) || 0, track: trackOf(cfg, r.university) }));
+  for (const [name, track] of Object.entries(cfg.universities)) if (!universities.some((u) => u.name === name)) universities.push({ name, active: 0, track, missing: true });
+  const names = courseNames();
+  const units = (packUnits().units || []).map((u) => ({ id: u.id, course: u.course, courseName: names[u.course] || u.course, title: u.name || u.title || u.id }));
+  const versions = await Promise.all(cfg.tracks.map(async (t) => {
+    const id = variantId(sprint.id, t.id);
+    return { track: t.id, sprintId: id, ownSet: await hasOwnSet(id), questions: Number((await one('SELECT COUNT(*) AS n FROM sprint_questions WHERE sprint_id = ?', id)).n) };
+  }));
+  res.json({ config: cfg, universities, units, courses: Object.entries(names).map(([id, name]) => ({ id, name })),
+    sprint: { id: sprint.id, versions }, previewTrack: await previewTrack(req.admin.id) });
+});
+adm.put('/tracks', requireSuper, async (req, res) => {
+  const before = await getTracks();
+  const cfg = await saveTracks(req.body || {});
+  await clearBoardCache();
+  await audit(req, 'tracks.updated', null, { before, after: cfg });
+  res.json({ ok: true, config: cfg });
+});
+// Which version this admin's portal preview shows ('' = everything). Students are not affected.
+adm.post('/preview-track', async (req, res) => {
+  await setPreviewTrack(req.admin.id, String((req.body && req.body.track) || ''));
+  res.json({ ok: true, previewTrack: await previewTrack(req.admin.id) });
+});
+
 // ---------- Sprint questions (one set per Sprint ID). Everyone can read; super admins edit.
 adm.get('/sprints', async (req, res) => {
   const mine = await sprintFor({ kind: 'admin', id: req.admin.id });
@@ -759,7 +797,7 @@ adm.get('/sprints', async (req, res) => {
 // Which Sprint this super admin's portal preview shows (null = the current Sprint). Students are not affected.
 adm.post('/preview', requireSuper, async (req, res) => {
   const id = req.body && req.body.sprintId ? String(req.body.sprintId).trim() : '';
-  if (id && !/^[A-Za-z0-9_.-]{3,60}$/.test(id)) return res.status(400).json({ error: 'BAD_SPRINT', message: 'Unknown Sprint ID.' });
+  if (id && !/^[A-Za-z0-9_.-]{3,70}$/.test(id)) return res.status(400).json({ error: 'BAD_SPRINT', message: 'Unknown Sprint ID.' });
   await setPreviewSprint({ kind: 'admin', id: req.admin.id }, id || null);
   res.json({ ok: true, previewSprint: (await sprintFor({ kind: 'admin', id: req.admin.id })).previewOf || null });
 });
@@ -1266,7 +1304,7 @@ adm.patch('/admins/:id', requireSuper, async (req, res) => {
 // ===================================================================== errors
 api.use((req, res) => res.status(404).json({ error: 'NOT_FOUND', message: 'No such API route.' }));
 app.use((err, req, res, next) => {
-  if (err instanceof AuthError || err instanceof SprintError || err instanceof ContentError || err instanceof PhotoError || err instanceof PracticeError || err instanceof BinError) {
+  if (err instanceof AuthError || err instanceof SprintError || err instanceof ContentError || err instanceof PhotoError || err instanceof PracticeError || err instanceof BinError || err instanceof TrackError) {
     return res.status(err.status).json({ error: err.code, message: err.message, ...(err.extra || {}) });
   }
   if (err && err.type === 'entity.parse.failed') return res.status(400).json({ error: 'BAD_JSON', message: 'Invalid JSON.' });

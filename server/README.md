@@ -78,6 +78,23 @@ Each unit is one lesson with three steps in the bar at the top: **Watch** (MP4 v
 - Read shows "Reading material is coming soon" until something is uploaded.
 - The built-in units and their default files are listed in `server/content/units.json` (`watch.file`, `play.file`, optional `read.file`). They are copied into the site by `npm run build`, so no cloud storage is needed. Unit ids must never change once students have progress.
 
+## University versions (Skill Assessment, Module Quiz, …)
+
+Universities take different assessments after the Sprint, so each one can get its own version of the portal
+(**Admin → University versions**, code in `tracks.js`):
+
+- **Versions**: Skill Assessment (`sa`) and Module Quiz (`mq`) to start with; rename, add or remove them there.
+- **Universities**: each university gets one version, or none. A university without a version sees the full portal and
+  the main Sprint test, exactly as before.
+- **Topics**: tick the versions that see a course or topic (nothing ticked = every version; a topic's own ticks win over
+  its course's). Practice follows Learn, so a hidden topic's Practice questions are hidden too.
+- **Sprint test**: a version takes the question set of the Sprint ID `<sprint id>--<version id>` when Sprint questions
+  has one (or `content/sprint-sets/<sprint id>--<version id>.json`), otherwise the main set. Results and leaderboards
+  are filed under that ID; boards stay per university. A student who has started a version keeps it, even if their
+  university's version changes mid-Sprint.
+- Admins can preview the portal as a version (same page, *Preview the portal as*). Analytics read each student's finished
+  steps from the layout the portal saved with them, so hidden topics never shift the numbers.
+
 ## Student master data
 
 Students register with their **NIAT ID** and **their own mobile number** (verified by OTP). An admin approves each registration in **Admin → Approvals**, which shows whether the number matches the sheet and flags two people claiming one NIAT ID. Afterwards students log in with their NIAT ID; codes go to their own number. The master list is the Excel sheet (first sheet) or a CSV with these columns:

@@ -12,6 +12,7 @@ Most day-to-day changes need **no deployment at all**: they are done in the admi
 | Let a student register again from scratch | **Admin → Students** → student → *Reset registration* (super admin) | none |
 | Add, replace or remove a lesson video | **Admin → Learning bytes** | none |
 | Change Sprint date, time, duration; show/hide leaderboard | **Admin → Sprint settings** | none |
+| A different version of the Sprint per university, by the assessment it takes next (Skill Assessment, Module Quiz, …): which topics (and so which Practice questions) each version sees, and its own Sprint test | **Admin → University versions**: give each university a version and tick the versions that see each course or topic. For a version's own test, add questions to the Sprint ID `<sprint id>--<version id>` (the page's *Make its questions* button opens it in Sprint questions); without them the version takes the main test. Code: `server/tracks.js` | none |
 | Mark written answers, reset an attempt | **Admin → Results** | none |
 | Add/remove admins, reset an admin's 2-step | **Admin → Admins** | none |
 | Change SMS provider, keys, domain, secrets | `server/.env` on the server, then `docker compose up -d` | ~5–10 s |

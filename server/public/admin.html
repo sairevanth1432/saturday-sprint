@@ -283,7 +283,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
   // ------------------------------------------------------------------ layout
   var NAV = [
     ['overview', 'Overview'], ['approvals', 'Approvals'], ['students', 'Students'], ['results', 'Results'], ['questions', 'Sprint questions'], ['leaderboard', 'Leaderboard'], ['analytics', 'Student analytics', true], ['practiceq', 'Practice questions'], ['practice', 'Practice analytics'], ['likes', 'Video likes'], ['integrity', 'Integrity flags'],
-    ['media', 'Courses & topics'], ['master', 'Master data'], ['archives', 'Archives', true], ['feedback', 'Feedback'], '-', ['settings', 'Sprint settings'], ['admins', 'Admins', true], ['bin', 'Recycle bin'], ['audit', 'Audit log'], ['account', 'My account']
+    ['media', 'Courses & topics'], ['versions', 'University versions'], ['master', 'Master data'], ['archives', 'Archives', true], ['feedback', 'Feedback'], '-', ['settings', 'Sprint settings'], ['admins', 'Admins', true], ['bin', 'Recycle bin'], ['audit', 'Audit log'], ['account', 'My account']
   ];
   function layout(content) {
     var nav = h('div', { class: 'nav' }, NAV.map(function (n) {
@@ -678,7 +678,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         var base = '/api/admin/sprints/' + encodeURIComponent(d.sprintId) + '/questions';
         var unitTitle = function (id) { var u = d.units.find(function (x) { return x.id === id; }); return u ? u.title : ''; };
         var sel = h('select', { onchange: function () { st.sprint = this.value; refresh(); } }, sp.sprints.map(function (s) {
-          return h('option', { value: s.id, selected: s.id === st.sprint ? true : null }, s.id + (s.current ? ' (current)' : '') + (s.attempts ? ' · ' + s.attempts + ' attempts' : ''));
+          return h('option', { value: s.id, selected: s.id === st.sprint ? true : null }, s.id + (s.current ? ' (current)' : s.version ? ' (' + s.version + ' version)' : '') + (s.attempts ? ' · ' + s.attempts + ' attempts' : ''));
         }));
         var move = function (i, dir) {
           var ids = d.questions.map(function (q) { return q.id; }), j = i + dir;
@@ -2066,6 +2066,112 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
           h('div', { class: 'note' }, 'A student who starts late still has to finish by the closing time. Unsubmitted attempts are auto-submitted from their last autosave when time runs out. ' +
             'Questions come from the portal HTML: after changing them, run "npm run build:portal" on the server. There are currently ' + d.questions + ' questions. Marks: MCQ ' + d.marks.mcq + ', coding ' + d.marks.code + ' (partial by tests passed), written ' + d.marks.text + ' (panel).'),
           ro ? null : h('div', { class: 'row' }, h('button', { class: 'btn pri', type: 'submit' }, 'Save settings'))));
+    });
+  };
+
+  // ---------- University versions (server: tracks.js). Universities take different assessments after the Sprint (a
+  // Skill Assessment, a Module Quiz, …): each university gets a version, each version sees its own topics (Practice
+  // follows Learn) and can have its own Sprint test, the set of the Sprint ID "<sprint id>--<version>".
+  VIEWS.versions = function () {
+    return api('GET', '/api/admin/tracks').then(function (d) {
+      var ro = !isSuper();
+      var st = JSON.parse(JSON.stringify(d.config)); // edited here, saved with "Save versions"
+      var dirty = false;
+      var wrap = h('div', { style: 'display:flex;flex-direction:column;gap:16px' });
+      var touch = function () { dirty = true; render(); };
+      var nameOf = function (id) { var t = st.tracks.filter(function (x) { return x.id === id; })[0]; return t ? t.name : id; };
+      var versionPick = function (value, onPick, emptyLabel) {
+        return h('select', { disabled: ro || null, onchange: function () { onPick(this.value); } },
+          h('option', { value: '', selected: !value ? true : null }, emptyLabel),
+          st.tracks.map(function (t) { return h('option', { value: t.id, selected: t.id === value ? true : null }, t.name); }));
+      };
+      // who sees a topic or course: ticked versions only; nothing ticked = every version
+      var whoSees = function (map, id) {
+        var list = map[id] || [];
+        return h('div', { class: 'row', style: 'gap:12px;flex-wrap:wrap' }, st.tracks.map(function (t) {
+          var cb = h('input', { type: 'checkbox', checked: list.indexOf(t.id) >= 0, disabled: ro || null, onchange: function () {
+            var l = (map[id] || []).filter(function (x) { return x !== t.id; });
+            if (this.checked) l.push(t.id);
+            if (l.length) map[id] = l; else delete map[id];
+            touch();
+          } });
+          return h('label', { class: 'row', style: 'gap:6px' }, cb, t.name);
+        }));
+      };
+      var save = function () {
+        api('PUT', '/api/admin/tracks', st).then(function () { dirty = false; toast('Versions saved. Students see the change within a minute.'); refresh(); }, fail);
+      };
+      function render() {
+        var counts = {}; d.universities.forEach(function (u) { var t = st.universities[u.name] || ''; counts[t] = (counts[t] || 0) + u.active; });
+        var byCourse = {};
+        d.units.forEach(function (u) { (byCourse[u.course] = byCourse[u.course] || []).push(u); });
+        var preview = h('select', { onchange: function () {
+          api('POST', '/api/admin/preview-track', { track: this.value }).then(function (r) { d.previewTrack = r.previewTrack; toast(r.previewTrack ? 'Your portal preview now shows the ' + nameOf(r.previewTrack) + ' version.' : 'Your portal preview shows everything again.'); }, fail);
+        } }, h('option', { value: '' }, 'Everything (no version)'), d.config.tracks.map(function (t) { return h('option', { value: t.id, selected: t.id === d.previewTrack ? true : null }, t.name); }));
+        wrap.replaceChildren(
+          header('~/admin/versions', 'University versions', 'Universities take different assessments after the Sprint, such as a Skill Assessment or a Module Quiz. Give each university a version: its students see only that version\'s topics in Learn and Practice, and take that version\'s Sprint test. A university without a version sees the full portal and the main test.',
+            ro ? null : [h('button', { class: 'btn pri', disabled: !dirty || null, onclick: save }, dirty ? 'Save versions' : 'Saved')]),
+          ro ? h('div', { class: 'note' }, 'Read-only. Only a super admin can change versions.') : null,
+          dirty ? h('div', { class: 'note warn' }, 'Unsaved changes. Students see the versions only after you press Save versions.') : null,
+
+          h('div', { class: 'card' }, h('h2', null, 'Versions'),
+            h('p', { class: 'soft', style: 'margin:0 0 10px' }, 'The assessments your universities take. The short id is part of the version\'s Sprint ID and cannot change once saved.'),
+            h('table', null, h('thead', null, h('tr', null, ['Name', 'Id', 'Students', ''].map(function (t) { return h('th', null, t); }))),
+              h('tbody', null, st.tracks.map(function (t, i) {
+                var saved = d.config.tracks.some(function (x) { return x.id === t.id; });
+                return h('tr', null,
+                  h('td', null, h('input', { type: 'text', value: t.name, disabled: ro || null, maxlength: 60, oninput: function () { t.name = this.value; if (!dirty) touch(); }, onchange: render })),
+                  h('td', { class: 'mono' }, saved ? t.id : h('input', { type: 'text', value: t.id, disabled: ro || null, maxlength: 8, style: 'width:90px', placeholder: 'e.g. mq', oninput: function () { t.id = this.value.toLowerCase().replace(/[^a-z0-9]/g, ''); }, onchange: render })),
+                  h('td', null, String(counts[t.id] || 0)),
+                  h('td', null, ro ? null : h('button', { class: 'btn sm bad', onclick: function () {
+                    if (!confirm('Remove the version "' + t.name + '"? Its universities get the full portal and the main test; its topics become visible to everyone.')) return;
+                    st.tracks.splice(i, 1);
+                    Object.keys(st.universities).forEach(function (u) { if (st.universities[u] === t.id) delete st.universities[u]; });
+                    [st.units, st.courses].forEach(function (m) { Object.keys(m).forEach(function (k) { m[k] = m[k].filter(function (x) { return x !== t.id; }); if (!m[k].length) delete m[k]; }); });
+                    touch();
+                  } }, 'Remove')));
+              }))),
+            ro ? null : h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'btn sm', onclick: function () {
+              var n = 1; while (st.tracks.some(function (t) { return t.id === 'v' + n; })) n++;
+              st.tracks.push({ id: 'v' + n, name: 'New version' }); touch();
+            } }, '+ Add version'))),
+
+          h('div', { class: 'card' }, h('h2', null, 'Universities'),
+            h('p', { class: 'soft', style: 'margin:0 0 10px' }, (counts[''] || 0) + ' active students have no version (full portal). ' + st.tracks.map(function (t) { return nameOf(t.id) + ': ' + (counts[t.id] || 0); }).join(' · ')),
+            d.universities.length ? h('table', null, h('thead', null, h('tr', null, ['University', 'Active students', 'Version'].map(function (t) { return h('th', null, t); }))),
+              h('tbody', null, d.universities.map(function (u) {
+                return h('tr', null, h('td', null, u.name, u.missing ? h('div', { class: 'muted' }, 'not in the master list now') : null), h('td', null, String(u.active)),
+                  h('td', null, versionPick(st.universities[u.name] || '', function (v) { if (v) st.universities[u.name] = v; else delete st.universities[u.name]; touch(); }, 'Full portal (no version)')));
+              }))) : h('p', { class: 'muted' }, 'No universities in the master list yet (Master data).')),
+
+          h('div', { class: 'card' }, h('h2', null, 'Topics'),
+            h('p', { class: 'soft', style: 'margin:0 0 10px' }, 'Tick the versions that see a course or topic. Nothing ticked = every version. A topic\'s own ticks win over its course\'s. Practice questions follow their Learn topic.'),
+            h('table', null, h('thead', null, h('tr', null, ['Course / topic', 'Seen by'].map(function (t) { return h('th', null, t); }))),
+              h('tbody', null, d.courses.filter(function (c) { return byCourse[c.id]; }).map(function (c) {
+                return [h('tr', null, h('td', null, h('b', null, c.name)), h('td', null, whoSees(st.courses, c.id), !(st.courses[c.id] || []).length ? h('div', { class: 'muted', style: 'font-size:12px' }, 'every version') : null))]
+                  .concat(byCourse[c.id].map(function (u) {
+                    var own = (st.units[u.id] || []).length, fromCourse = (st.courses[c.id] || []).length;
+                    return h('tr', null, h('td', { style: 'padding-left:28px' }, u.title),
+                      h('td', null, whoSees(st.units, u.id), h('div', { class: 'muted', style: 'font-size:12px' },
+                        own ? 'its own setting' : fromCourse ? 'as the course: ' + st.courses[c.id].map(nameOf).join(', ') : 'every version')));
+                  }));
+              })))),
+
+          h('div', { class: 'card' }, h('h2', null, 'Sprint test · ' + d.sprint.id),
+            h('p', { class: 'soft', style: 'margin:0 0 10px' }, 'A version takes its own question set when Sprint questions has one for its Sprint ID; otherwise it takes the main test. Leaderboards stay per university. A student who already started keeps the test they started.'),
+            h('table', null, h('thead', null, h('tr', null, ['Version', 'Sprint ID', 'Test', ''].map(function (t) { return h('th', null, t); }))),
+              h('tbody', null, d.sprint.versions.map(function (v) {
+                return h('tr', null, h('td', null, nameOf(v.track)), h('td', { class: 'mono' }, v.sprintId),
+                  h('td', null, v.ownSet ? pill('own set' + (v.questions ? ' · ' + v.questions + ' questions' : ''), 'ok') : pill('main test')),
+                  h('td', null, h('button', { class: 'btn sm', onclick: function () { CACHE.questions.sprint = v.sprintId; go('questions'); } }, v.ownSet ? 'Open questions' : 'Make its questions')));
+              }))),
+            dirty ? h('p', { class: 'muted', style: 'margin:8px 0 0' }, 'New versions appear here after saving.') : null),
+
+          h('div', { class: 'card row', style: 'justify-content:space-between' },
+            h('div', null, h('b', null, 'Preview the portal as'), h('div', { class: 'muted', style: 'font-size:13px' }, 'Only your own preview changes (Open student portal). Uses the saved versions.')), preview));
+      }
+      render();
+      return wrap;
     });
   };
 
