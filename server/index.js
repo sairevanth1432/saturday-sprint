@@ -636,7 +636,7 @@ adm.post('/users/:roll/status', async (req, res) => {
 });
 
 // ---------- practice questions added by admins (MCQ and coding, per course and topic)
-adm.get('/practice-questions', async (req, res) => res.json({ rows: await listPractice(), courses: PRACTICE_COURSES, versions: (await getTracks()).tracks }));
+adm.get('/practice-questions', async (req, res) => { const t = await getTracks(); res.json({ rows: await listPractice(), courses: PRACTICE_COURSES, versions: t.tracks, universities: t.universities }); });
 adm.post('/practice-questions', async (req, res) => {
   await checkVersionIds((req.body || {}).versions);
   const r = await addPractice(String((req.body || {}).kind || ''), req.body || {}, req.admin.email);
@@ -991,7 +991,7 @@ adm.get('/media', async (req, res) => {
     courses: builtinCourses().map((c) => ({ ...c, custom: false })).concat(customCourses().map((c) => ({ id: c.id, name: c.name, custom: true }))), storage: kind, blob: kind === 'blob', s3: kind === 's3', localUpload: kind === 'local',
     maxBytes: config.maxVideoBytes, maxHtmlBytes: maxBytesFor('play'), maxVideos: MAX_VIDEOS,
     folder: config.isVercel ? 'server/public/learning-bytes/ (in the repository; redeploy after adding files)' : config.learningBytesDir,
-    versions: await (async () => { const t = await getTracks(); return { tracks: t.tracks, units: t.units, courses: t.courses }; })() });
+    versions: await (async () => { const t = await getTracks(); return { tracks: t.tracks, units: t.units, courses: t.courses, universities: t.universities }; })() });
 });
 // S3-compatible storage (Cloudflare R2…): hand the browser a signed URL to PUT the file to directly.
 adm.post('/media/:unitId/:slot/presign', async (req, res) => {

@@ -92,7 +92,8 @@ Universities take different assessments after the Sprint, so each one can get it
   has one (or `content/sprint-sets/<sprint id>--<version id>.json`), otherwise the main set. Results and leaderboards
   are filed under that ID; boards stay per university. A student who has started a version keeps it, even if their
   university's version changes mid-Sprint.
-- **Version ID on content**: the Version ID can also be set where content is added. *Courses & topics*: the
+- **Version ID on content**: a *Version ID* dropdown (Every version, or one version from this page with its
+  universities) where content is added. *Courses & topics*: the
   *Add course* and *Add topic / Edit* forms, and a *Version* button on every course and topic (built-in ones too).
   *Practice questions*: the add/edit form and *Import JSON* (given to every question in the files), plus a *Version*
   filter. *Sprint questions*: a *Version* dropdown next to the Sprint that opens `<sprint id>--<version id>`. These are

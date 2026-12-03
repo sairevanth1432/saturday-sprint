@@ -1942,6 +1942,7 @@ test('Version ID on content: topics, courses and Practice questions added with a
   clearSettingCache();
   const media = (await ADM('GET', '/api/admin/media')).body;
   assert.deepEqual(media.versions.tracks.map((t) => t.id), ['sa', 'mq']);
+  assert.equal(media.versions.universities['ALARD - Pune'], 'sa', 'the Version ID dropdown lists the universities of each version');
   const course = media.courses[0].id;
 
   // a topic added with Version ID mq: only Module Quiz universities (and universities without a version) see it
@@ -1979,6 +1980,7 @@ test('Version ID on content: topics, courses and Practice questions added with a
   assert.equal((await ADM('POST', '/api/admin/practice-questions', { kind: 'code', course: 'pf', topic: 'For Loop', title: 'Vid MQ code', text: 'Print the number given.', tests: [{ input: '1', output: '1' }], versions: ['mq'] })).status, 200);
   const rows = (await ADM('GET', '/api/admin/practice-questions')).body;
   assert.deepEqual(rows.versions.map((t) => t.id), ['sa', 'mq']);
+  assert.equal(rows.universities['Geeta University - Panipat'], 'mq');
   assert.deepEqual(rows.rows.find((r) => r.data.q === 'Vid SA MCQ?').data.versions, ['sa']);
   const px = async (c) => (await c('GET', '/api/bootstrap')).body.practiceExtra;
   const [pSa, pMq, pNone] = [await px(SA), await px(MQ), await px(NONE)];

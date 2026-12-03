@@ -194,18 +194,29 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
   function pill(text, kind) { return h('span', { class: 'pill ' + (kind || '') }, text); }
   // ---------- Version ID (University versions): which versions see a piece of content. None ticked = every version.
   // tracks = [{ id, name }]. Returns { node, value() }; value() is undefined when no versions exist (nothing to send).
+  // The versions of Admin → University versions, each with the universities mapped to it (shown in the dropdown).
+  function withUniversities(tracks, universities) {
+    return (tracks || []).map(function (t) {
+      return { id: t.id, name: t.name, unis: Object.keys(universities || {}).filter(function (u) { return universities[u] === t.id; }).sort() };
+    });
+  }
+  // Version ID dropdown: "Every version" or one version from University versions (with its universities). Content that
+  // already has several versions (ticked on the University versions page) keeps them unless another choice is made.
   function versionField(tracks, selected, note) {
     if (!tracks || !tracks.length) return { node: '', value: function () { return undefined; } };
-    var chosen = (selected || []).slice();
-    var node = h('div', { class: 'field' }, h('label', null, 'Version ID'),
-      h('div', { class: 'row', style: 'gap:14px;flex-wrap:wrap' }, tracks.map(function (t) {
-        return h('label', { class: 'row', style: 'gap:6px' }, h('input', { type: 'checkbox', checked: chosen.indexOf(t.id) >= 0, onchange: function () {
-          chosen = chosen.filter(function (x) { return x !== t.id; });
-          if (this.checked) chosen.push(t.id);
-        } }), t.name + ' (' + t.id + ')');
-      })),
-      h('div', { class: 'muted', style: 'font-size:12px' }, note || 'Only universities mapped to a ticked version see it (Admin → University versions). None ticked = every version.'));
-    return { node: node, value: function () { return chosen.slice(); } };
+    var cur = (selected || []).filter(function (id) { return tracks.some(function (t) { return t.id === id; }); });
+    var many = cur.length > 1 ? cur.slice() : null;
+    var sel = h('select', { title: 'Version ID' },
+      h('option', { value: '', selected: !cur.length ? true : null }, 'Every version (all universities)'),
+      tracks.map(function (t) {
+        var u = t.unis || [];
+        return h('option', { value: t.id, selected: cur.length === 1 && cur[0] === t.id ? true : null },
+          t.name + ' (' + t.id + ') · ' + (u.length ? u.join(', ') : 'no university yet'));
+      }),
+      many ? h('option', { value: '*', selected: true }, versionLabel(tracks, many) + ' (set on University versions)') : null);
+    var node = h('div', { class: 'field' }, h('label', null, 'Version ID'), sel,
+      h('div', { class: 'muted', style: 'font-size:12px' }, note || 'Only universities mapped to this version see it (Admin → University versions).'));
+    return { node: node, value: function () { return sel.value === '*' ? many.slice() : sel.value ? [sel.value] : []; } };
   }
   function versionLabel(tracks, list) {
     var names = (list || []).map(function (id) { var t = (tracks || []).filter(function (x) { return x.id === id; })[0]; return t ? t.name : ''; }).filter(Boolean);
@@ -1656,7 +1667,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
           orientation: h('select', null, [['landscape', 'Landscape 16:9'], ['portrait', 'Upright 9:16 (phone video)']].map(function (o) { return h('option', { value: o[0], selected: (l ? l.orientation : 'landscape') === o[0] ? true : null }, o[1]); })),
           practiceTopic: h('input', { type: 'text', maxlength: 120, value: l ? (l.practiceTopic || '') : '', placeholder: 'Optional: the Practice topic for this unit (analytics)' })
         };
-        var vf = versionField(V.tracks, l ? V.units[l.id] : [], 'Only universities mapped to a ticked version see this topic and its Practice questions. None ticked = as its course (every version unless the course has a Version ID).');
+        var vf = versionField(V.tracks, l ? V.units[l.id] : [], 'Only universities mapped to this version see the topic and its Practice questions. Every version = as its course.');
         dr.set(h('form', { style: 'display:flex;flex-direction:column;gap:14px', onsubmit: function (e) {
           e.preventDefault();
           var body = { title: f.title.value, goal: f.goal.value, concept: f.concept.value, orientation: f.orientation.value, practiceTopic: f.practiceTopic.value, versions: vf.value() };
@@ -1675,7 +1686,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
       };
       var addCourse = function () {
         var dr = drawer(), name = h('input', { type: 'text', maxlength: 80, placeholder: 'e.g. Data Structures', required: true });
-        var vf = versionField(V.tracks, [], 'Only universities mapped to a ticked version see this course and its topics. None ticked = every version.');
+        var vf = versionField(V.tracks, [], 'Only universities mapped to this version see the course and its topics.');
         dr.set(h('form', { style: 'display:flex;flex-direction:column;gap:14px', onsubmit: function (e) {
           e.preventDefault();
           if (!name.value.trim()) return;
@@ -1686,6 +1697,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         setTimeout(function () { name.focus(); }, 50);
       };
       var V = info.versions || { tracks: [], units: {}, courses: {} };
+      V.tracks = withUniversities(V.tracks, V.universities);
       // Version ID button of a course or topic (built-in ones too): shows who sees it, click to change.
       var versionButton = function (kind, id, title) {
         if (!V.tracks.length) return null;
@@ -1693,7 +1705,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         var inherited = !own.length && unit ? (V.courses[unit.course] || []) : [];
         var text = own.length ? versionLabel(V.tracks, own) : inherited.length ? versionLabel(V.tracks, inherited) + ' (from course)' : 'every version';
         return h('button', { class: 'btn sm', type: 'button', title: 'Version ID: which university versions see this ' + (kind === 'units' ? 'topic' : 'course'), onclick: function () {
-          var dr = drawer(), vf = versionField(V.tracks, own, kind === 'courses' ? 'Its topics follow the course unless a topic has its own Version ID. None ticked = every version.' : 'None ticked = as its course (every version unless the course has a Version ID).');
+          var dr = drawer(), vf = versionField(V.tracks, own, kind === 'courses' ? 'Only universities mapped to this version see the course; its topics follow it unless a topic has its own Version ID.' : 'Only universities mapped to this version see the topic. Every version = as its course.');
           dr.set(h('form', { style: 'display:flex;flex-direction:column;gap:14px', onsubmit: function (e) {
             e.preventDefault();
             api('PUT', '/api/admin/content/versions/' + kind + '/' + encodeURIComponent(id), { versions: vf.value() }).then(function () { dr.close(); toast('Version ID saved. Students see the change after reloading.'); refresh(); }, fail);
@@ -1783,7 +1795,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
   VIEWS.practiceq = function () {
     var F = CACHE.pq = CACHE.pq || { course: '', topic: '', kind: '', status: 'live', version: '' };
     return api('GET', '/api/admin/practice-questions').then(function (d) {
-      var C = d.courses, topics = {}, VT = d.versions || [];
+      var C = d.courses, topics = {}, VT = withUniversities(d.versions, d.universities);
       var vOf = function (r) { return ((r.data && r.data.versions) || []).filter(function (id) { return VT.some(function (t) { return t.id === id; }); }); };
       // Version filter: '' = all; '*' = questions with no Version ID (every version); an id = the questions that version sees
       var vMatch = function (r) { var l = vOf(r); return !F.version || (F.version === '*' ? !l.length : !l.length || l.indexOf(F.version) >= 0); };
@@ -1799,7 +1811,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         var dr = drawer(), D = (r && r.data) || {};
         var course = h('select', null, Object.keys(C).map(function (k) { return h('option', { value: k, selected: (r ? r.course : F.course || 'pf') === k ? true : null }, C[k]); }));
         var topic = h('input', { type: 'text', list: 'pq-topics', maxlength: 120, value: r ? r.topic : F.topic || '', placeholder: 'e.g. Logical Operators', required: true });
-        var vf = versionField(VT, r ? vOf(r) : [], 'Only universities mapped to a ticked version see this question in Practice (and only if they also see its Learn topic). None ticked = every version.');
+        var vf = versionField(VT, r ? vOf(r) : [], 'Only universities mapped to this version see the question in Practice (if they also see its Learn topic).');
         var body, collect;
         if (kind === 'mcq') {
           var q = h('textarea', { rows: 3, maxlength: 2000, placeholder: 'The question' }, D.q || '');
@@ -1861,7 +1873,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
       // drafts (hidden from students until finished with Edit).
       var importJson = function () {
         var dr = drawer(), files = [], drafts = h('input', { type: 'checkbox', checked: true });
-        var ivf = versionField(VT, [], 'Given to every question in these files (importing again sets it again). None ticked = every version.');
+        var ivf = versionField(VT, [], 'Given to every question in these files (importing again sets it again).');
         var out = h('div', { style: 'display:flex;flex-direction:column;gap:12px' });
         var pick = h('input', { type: 'file', accept: '.json,application/json', multiple: true, onchange: function () {
           var list = Array.prototype.slice.call(pick.files);
