@@ -2111,8 +2111,8 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         wrap.replaceChildren(
           header('~/admin/versions', 'University versions', 'Universities take different assessments after the Sprint, such as a Skill Assessment or a Module Quiz. Give each university a version: its students see only that version\'s topics in Learn and Practice, and take that version\'s Sprint test. A university without a version sees the full portal and the main test.',
             ro ? null : [h('button', { class: 'btn pri', disabled: !dirty || null, onclick: save }, dirty ? 'Save versions' : 'Saved')]),
-          ro ? h('div', { class: 'note' }, 'Read-only. Only a super admin can change versions.') : null,
-          dirty ? h('div', { class: 'note warn' }, 'Unsaved changes. Students see the versions only after you press Save versions.') : null,
+          ro ? h('div', { class: 'note' }, 'Read-only. Only a super admin can change versions.') : '', // replaceChildren prints null as "null"
+          dirty ? h('div', { class: 'note warn' }, 'Unsaved changes. Students see the versions only after you press Save versions.') : '',
 
           h('div', { class: 'card' }, h('h2', null, 'Versions'),
             h('p', { class: 'soft', style: 'margin:0 0 10px' }, 'The assessments your universities take. The short id is part of the version\'s Sprint ID and cannot change once saved.'),
