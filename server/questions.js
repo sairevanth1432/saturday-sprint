@@ -3,10 +3,12 @@
 import { one, all, run, tx, getSetting, setSetting, parseJSON } from './db.js';
 import { getSprint, sprintFor, getQuestions, builtinQuestions, clearQuestionCache, rowToQuestion, resultView, SprintError, MARKS } from './sprint.js';
 import { packUnits } from './media.js';
+import { getTracks, sprintIdsOf, isVersionOf, trackName, VARIANT_SEP } from './tracks.js';
 
 const COURSES = { pf: 'Programming Foundations', genai: 'Intro to GenAI', wad: 'Web Application Development' };
 export const unitsList = () => (packUnits().units || []).map((u) => ({ id: u.id || (u.lessons && u.lessons[0] && u.lessons[0].id), course: u.course, title: u.name || u.title || '' }));
-const SPRINT_ID = /^[A-Za-z0-9_.-]{3,60}$/;
+// up to 60 characters, plus "--<version>" for a university version's set (tracks.js)
+const SPRINT_ID = /^[A-Za-z0-9_.-]{3,70}$/;
 function checkSprintId(id) {
   id = String(id || '').trim();
   if (!SPRINT_ID.test(id)) throw new SprintError('BAD_SPRINT', 'Unknown Sprint ID.', 400);
@@ -31,7 +33,12 @@ export async function listSprints({ include } = {}) {
   const list = rows.map((r) => ({ id: r.sprint_id, questions: Number(r.questions), attempts: Number(r.attempts), current: r.sprint_id === cur.id }));
   if (!list.some((s) => s.current)) list.push({ id: cur.id, questions: 0, attempts: 0, current: true });
   if (include && !list.some((s) => s.id === include)) list.push({ id: include, questions: 0, attempts: 0, current: false });
-  return list.sort((a, b) => (b.current - a.current) || a.id.localeCompare(b.id));
+  // the university versions of the current Sprint are always listed, so their own sets can be made (tracks.js)
+  const cfg = await getTracks();
+  for (const id of sprintIdsOf(cur.id, cfg).slice(1)) if (!list.some((s) => s.id === id)) list.push({ id, questions: 0, attempts: 0, current: false });
+  for (const s of list) if (s.id !== cur.id && isVersionOf(s.id, cur.id)) s.version = trackName(cfg, s.id.slice(cur.id.length + VARIANT_SEP.length)) || s.id.slice(cur.id.length + VARIANT_SEP.length);
+  const rank = (s) => (s.current ? 0 : s.version ? 1 : 2);
+  return list.sort((a, b) => (rank(a) - rank(b)) || a.id.localeCompare(b.id));
 }
 
 export async function listQuestions(rawId) {
@@ -148,7 +155,9 @@ export async function copyQuestions(rawId, from, by) {
 // ---------- review after the test
 export const REVIEW_MODES = ['hidden', 'after_close', 'after_submit'];
 export async function reviewMode(sprintId) {
-  const m = await getSetting('review_mode:' + sprintId, 'after_close');
+  // a university version ("<id>--<version>") follows its Sprint's setting unless it has its own
+  const i = String(sprintId).indexOf(VARIANT_SEP), base = i > 0 ? String(sprintId).slice(0, i) : null;
+  const m = await getSetting('review_mode:' + sprintId, base ? await getSetting('review_mode:' + base, 'after_close') : 'after_close');
   return REVIEW_MODES.includes(m) ? m : 'after_close';
 }
 export async function setReviewMode(sprintId, mode) {
@@ -161,11 +170,12 @@ export async function reviewFor(who, rawSprint) {
   const sprintId = rawSprint ? checkSprintId(rawSprint) : (await sprintFor(who)).id;
   const key = who.kind === 'admin' ? 'ADMIN-' + who.id : who.roll_no;
   const a = await one('SELECT * FROM attempts WHERE sprint_id = ? AND roll_no = ?', sprintId, key);
-  const sprint = { id: sprintId, title: sprintId === cur.id ? cur.title : sprintId, closeMs: sprintId === cur.id ? cur.closeMs : null };
+  const now0 = isVersionOf(sprintId, cur.id); // the current Sprint, or a university version of it
+  const sprint = { id: sprintId, title: now0 ? cur.title : sprintId, closeMs: now0 ? cur.closeMs : null };
   if (!a) return { open: false, reason: 'not_taken', sprint };
   if (a.status !== 'submitted') return { open: false, reason: 'not_submitted', sprint };
   const mode = await reviewMode(sprintId), now = Date.now();
-  const closed = sprintId !== cur.id || now >= cur.closeMs; // a past Sprint is over
+  const closed = !now0 || now >= cur.closeMs; // a past Sprint is over
   const open = who.kind === 'admin' || mode === 'after_submit' || (mode === 'after_close' && closed);
   const result = resultView(a);
   if (!open) return { open: false, reason: mode === 'hidden' ? 'hidden' : 'before_close', mode, sprint, result };

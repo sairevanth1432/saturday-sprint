@@ -192,6 +192,36 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
   var sc = function (x) { return x == null ? '–' : String(Math.round(Number(x) * 100) / 100); };
   var isSuper = function () { return ME && ME.role === 'super_admin'; };
   function pill(text, kind) { return h('span', { class: 'pill ' + (kind || '') }, text); }
+  // ---------- Version ID (University versions): which versions see a piece of content. None ticked = every version.
+  // tracks = [{ id, name }]. Returns { node, value() }; value() is undefined when no versions exist (nothing to send).
+  // The versions of Admin → University versions, each with the universities mapped to it (shown in the dropdown).
+  function withUniversities(tracks, universities) {
+    return (tracks || []).map(function (t) {
+      return { id: t.id, name: t.name, unis: Object.keys(universities || {}).filter(function (u) { return universities[u] === t.id; }).sort() };
+    });
+  }
+  // Version ID dropdown: "Every version" or one version from University versions (with its universities). Content that
+  // already has several versions (ticked on the University versions page) keeps them unless another choice is made.
+  function versionField(tracks, selected, note) {
+    if (!tracks || !tracks.length) return { node: '', value: function () { return undefined; } };
+    var cur = (selected || []).filter(function (id) { return tracks.some(function (t) { return t.id === id; }); });
+    var many = cur.length > 1 ? cur.slice() : null;
+    var sel = h('select', { title: 'Version ID' },
+      h('option', { value: '', selected: !cur.length ? true : null }, 'Every version (all universities)'),
+      tracks.map(function (t) {
+        var u = t.unis || [];
+        return h('option', { value: t.id, selected: cur.length === 1 && cur[0] === t.id ? true : null },
+          t.name + ' (' + t.id + ') · ' + (u.length ? u.join(', ') : 'no university yet'));
+      }),
+      many ? h('option', { value: '*', selected: true }, versionLabel(tracks, many) + ' (set on University versions)') : null);
+    var node = h('div', { class: 'field' }, h('label', null, 'Version ID'), sel,
+      h('div', { class: 'muted', style: 'font-size:12px' }, note || 'Only universities mapped to this version see it (Admin → University versions).'));
+    return { node: node, value: function () { return sel.value === '*' ? many.slice() : sel.value ? [sel.value] : []; } };
+  }
+  function versionLabel(tracks, list) {
+    var names = (list || []).map(function (id) { var t = (tracks || []).filter(function (x) { return x.id === id; })[0]; return t ? t.name : ''; }).filter(Boolean);
+    return names.length ? names.join(', ') : 'every version';
+  }
   // Student photo (opens full size in a new tab), or a dashed placeholder when there is none.
   function photo(url, size) {
     var st = 'width:' + size + 'px;height:' + size + 'px;border-radius:10px;flex-shrink:0;';
@@ -283,7 +313,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
   // ------------------------------------------------------------------ layout
   var NAV = [
     ['overview', 'Overview'], ['approvals', 'Approvals'], ['students', 'Students'], ['results', 'Results'], ['questions', 'Sprint questions'], ['leaderboard', 'Leaderboard'], ['analytics', 'Student analytics', true], ['practiceq', 'Practice questions'], ['practice', 'Practice analytics'], ['likes', 'Video likes'], ['integrity', 'Integrity flags'],
-    ['media', 'Courses & topics'], ['master', 'Master data'], ['archives', 'Archives', true], ['feedback', 'Feedback'], '-', ['settings', 'Sprint settings'], ['admins', 'Admins', true], ['bin', 'Recycle bin'], ['audit', 'Audit log'], ['account', 'My account']
+    ['media', 'Courses & topics'], ['versions', 'University versions'], ['master', 'Master data'], ['archives', 'Archives', true], ['feedback', 'Feedback'], '-', ['settings', 'Sprint settings'], ['admins', 'Admins', true], ['bin', 'Recycle bin'], ['audit', 'Audit log'], ['account', 'My account']
   ];
   function layout(content) {
     var nav = h('div', { class: 'nav' }, NAV.map(function (n) {
@@ -672,14 +702,27 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
     var st = CACHE.questions;
     return api('GET', '/api/admin/sprints').then(function (sp) {
       CACHE.previewSprint = sp.previewSprint;
-      if (!st.sprint || !sp.sprints.some(function (s) { return s.id === st.sprint; })) st.sprint = (sp.sprints.find(function (s) { return s.current; }) || sp.sprints[0]).id;
+      // Version ID (University versions): a version's own set is the Sprint ID "<sprint id>--<version id>"; the Sprint
+      // dropdown lists the Sprints, the Version dropdown picks the main test or a version's set.
+      var VT = sp.versions || [];
+      var baseOf = function (id) { var i = String(id).indexOf('--'); return i > 0 ? id.slice(0, i) : id; };
+      var verOf = function (id) { var b = baseOf(id), v = id.slice(b.length + 2); return VT.some(function (t) { return t.id === v; }) ? v : ''; };
+      var known = function (id) { return sp.sprints.some(function (s) { return s.id === id; }) || (verOf(id) && sp.sprints.some(function (s) { return s.id === baseOf(id); })); };
+      if (!st.sprint || !known(st.sprint)) st.sprint = (sp.sprints.find(function (s) { return s.current; }) || sp.sprints[0]).id;
       return api('GET', '/api/admin/sprints/' + encodeURIComponent(st.sprint) + '/questions').then(function (d) {
         var canEdit = isSuper() && !d.locked, custom = d.source === 'custom';
         var base = '/api/admin/sprints/' + encodeURIComponent(d.sprintId) + '/questions';
         var unitTitle = function (id) { var u = d.units.find(function (x) { return x.id === id; }); return u ? u.title : ''; };
-        var sel = h('select', { onchange: function () { st.sprint = this.value; refresh(); } }, sp.sprints.map(function (s) {
-          return h('option', { value: s.id, selected: s.id === st.sprint ? true : null }, s.id + (s.current ? ' (current)' : '') + (s.attempts ? ' · ' + s.attempts + ' attempts' : ''));
+        var curBase = baseOf(st.sprint), curVer = verOf(st.sprint);
+        var bases = sp.sprints.filter(function (s) { return !verOf(s.id); });
+        var sel = h('select', { title: 'Sprint', onchange: function () { st.sprint = this.value + (curVer ? '--' + curVer : ''); refresh(); } }, bases.map(function (s) {
+          return h('option', { value: s.id, selected: s.id === curBase ? true : null }, s.id + (s.current ? ' (current)' : '') + (s.attempts ? ' · ' + s.attempts + ' attempts' : ''));
         }));
+        var verSel = VT.length ? h('select', { title: 'Version ID', onchange: function () { st.sprint = curBase + (this.value ? '--' + this.value : ''); refresh(); } },
+          [h('option', { value: '', selected: !curVer ? true : null }, 'Main test (every version)')].concat(VT.map(function (t) {
+            var row = sp.sprints.filter(function (s) { return s.id === curBase + '--' + t.id; })[0];
+            return h('option', { value: t.id, selected: t.id === curVer ? true : null }, 'Version: ' + t.name + ' (' + t.id + ')' + (row && row.questions ? ' · ' + row.questions + ' questions' : ' · takes the main test'));
+          }))) : null;
         var move = function (i, dir) {
           var ids = d.questions.map(function (q) { return q.id; }), j = i + dir;
           if (j < 0 || j >= ids.length) return;
@@ -707,6 +750,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         if (sp.previewSprint) head.push(h('div', { class: 'note' }, 'Your portal preview shows Sprint ', h('b', null, sp.previewSprint), ' (students see the live Sprint). ',
           h('a', { href: '#', onclick: function (e) { e.preventDefault(); api('POST', '/api/admin/preview', { sprintId: '' }).then(function () { toast('Preview is back on the live Sprint.'); refresh(); }, fail); } }, 'Preview the live Sprint instead')));
         if (d.locked) head.push(h('div', { class: 'note warn' }, d.attempts + ' student' + (d.attempts === 1 ? ' has' : 's have') + ' started this Sprint, so its questions are locked: answers are stored by question number. For a new set, set a new Sprint ID in Sprint settings.'));
+        else if (!custom && curVer) head.push(h('div', { class: 'note' }, 'The ' + (VT.filter(function (t) { return t.id === curVer; })[0] || {}).name + ' version has no questions of its own yet, so its universities take the main test of ' + curBase + '. ' + (isSuper() ? 'Use "Copy questions…" to start from the main test, or add its first question.' : 'A super admin can give it its own questions.')));
         else if (!custom) head.push(h('div', { class: 'note' }, 'This Sprint uses the built-in questions from the portal (shown below). ' + (isSuper() ? 'Copy them to edit them, or add your first question to start an empty set.' : 'A super admin can replace them.')));
         if (!isSuper()) head.push(h('div', { class: 'note' }, 'Read-only. Only a super admin can change questions.'));
         var list = d.questions.map(function (q, i) {
@@ -726,7 +770,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         });
         return h('div', { style: 'display:flex;flex-direction:column;gap:14px;max-width:980px' },
           header('~/admin/questions', 'Sprint questions', d.questions.length + ' questions · ' + d.maxTotal + ' marks · ' + (custom ? 'own set for this Sprint' : 'built-in set'),
-            [sel, isSuper() && d.questions.length ? h('button', { class: 'btn', title: 'Take this Sprint\'s test in the student portal now (admin preview: any time, never ranked)', onclick: testThis }, 'Test this Sprint ↗') : null,
+            [sel, verSel, isSuper() && d.questions.length ? h('button', { class: 'btn', title: 'Take this Sprint\'s test in the student portal now (admin preview: any time, never ranked)', onclick: testThis }, 'Test this Sprint ↗') : null,
               canEdit && !custom ? h('button', { class: 'btn', onclick: copyFrom }, 'Copy questions…') : null,
               canEdit ? h('button', { class: 'btn pri', onclick: function () {
                 if (!custom && !confirm('Start an empty set for ' + d.sprintId + '? The built-in questions will no longer be used for this Sprint. To keep and edit them, use "Copy questions…" instead.')) return;
@@ -1623,9 +1667,10 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
           orientation: h('select', null, [['landscape', 'Landscape 16:9'], ['portrait', 'Upright 9:16 (phone video)']].map(function (o) { return h('option', { value: o[0], selected: (l ? l.orientation : 'landscape') === o[0] ? true : null }, o[1]); })),
           practiceTopic: h('input', { type: 'text', maxlength: 120, value: l ? (l.practiceTopic || '') : '', placeholder: 'Optional: the Practice topic for this unit (analytics)' })
         };
+        var vf = versionField(V.tracks, l ? V.units[l.id] : [], 'Only universities mapped to this version see the topic and its Practice questions. Every version = as its course.');
         dr.set(h('form', { style: 'display:flex;flex-direction:column;gap:14px', onsubmit: function (e) {
           e.preventDefault();
-          var body = { title: f.title.value, goal: f.goal.value, concept: f.concept.value, orientation: f.orientation.value, practiceTopic: f.practiceTopic.value };
+          var body = { title: f.title.value, goal: f.goal.value, concept: f.concept.value, orientation: f.orientation.value, practiceTopic: f.practiceTopic.value, versions: vf.value() };
           var call = l ? api('PATCH', '/api/admin/content/units/' + encodeURIComponent(l.id), body) : api('POST', '/api/admin/content/units', Object.assign({ course: f.course.value }, body));
           call.then(function () { dr.close(); toast(l ? 'Topic updated.' : 'Topic added. Upload its Watch, Play and Read files in its row.'); refresh(); }, fail);
         } },
@@ -1635,16 +1680,42 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
           h('div', { class: 'field' }, h('label', null, 'Goal line'), f.goal),
           h('div', { class: 'field' }, h('label', null, 'Concept'), f.concept),
           h('div', { class: 'grid g2' }, h('div', { class: 'field' }, h('label', null, 'Video shape'), f.orientation), h('div', { class: 'field' }, h('label', null, 'Practice topic'), f.practiceTopic)),
+          vf.node,
           h('div', { class: 'row' }, h('button', { class: 'btn pri', type: 'submit' }, l ? 'Save topic' : 'Add topic'), h('button', { class: 'btn', type: 'button', onclick: function () { dr.close(); } }, 'Cancel'))));
         setTimeout(function () { f.title.focus(); }, 50);
       };
       var addCourse = function () {
-        var name = prompt('Name of the new course (e.g. Data Structures):');
-        if (!name || !name.trim()) return;
-        api('POST', '/api/admin/content/courses', { name: name }).then(function () { toast('Course added. Add its first topic: courses without topics are hidden from students.'); refresh(); }, fail);
+        var dr = drawer(), name = h('input', { type: 'text', maxlength: 80, placeholder: 'e.g. Data Structures', required: true });
+        var vf = versionField(V.tracks, [], 'Only universities mapped to this version see the course and its topics.');
+        dr.set(h('form', { style: 'display:flex;flex-direction:column;gap:14px', onsubmit: function (e) {
+          e.preventDefault();
+          if (!name.value.trim()) return;
+          api('POST', '/api/admin/content/courses', { name: name.value, versions: vf.value() }).then(function () { dr.close(); toast('Course added. Add its first topic: courses without topics are hidden from students.'); refresh(); }, fail);
+        } }, header('~/admin/courses/new', 'Add a course', 'Students see it once it has a topic.'),
+          h('div', { class: 'field' }, h('label', null, 'Course name'), name), vf.node,
+          h('div', { class: 'row' }, h('button', { class: 'btn pri', type: 'submit' }, 'Add course'), h('button', { class: 'btn', type: 'button', onclick: function () { dr.close(); } }, 'Cancel'))));
+        setTimeout(function () { name.focus(); }, 50);
+      };
+      var V = info.versions || { tracks: [], units: {}, courses: {} };
+      V.tracks = withUniversities(V.tracks, V.universities);
+      // Version ID button of a course or topic (built-in ones too): shows who sees it, click to change.
+      var versionButton = function (kind, id, title) {
+        if (!V.tracks.length) return null;
+        var own = (V[kind] || {})[id] || [], unit = kind === 'units' && info.lessons.filter(function (x) { return x.id === id; })[0];
+        var inherited = !own.length && unit ? (V.courses[unit.course] || []) : [];
+        var text = own.length ? versionLabel(V.tracks, own) : inherited.length ? versionLabel(V.tracks, inherited) + ' (from course)' : 'every version';
+        return h('button', { class: 'btn sm', type: 'button', title: 'Version ID: which university versions see this ' + (kind === 'units' ? 'topic' : 'course'), onclick: function () {
+          var dr = drawer(), vf = versionField(V.tracks, own, kind === 'courses' ? 'Only universities mapped to this version see the course; its topics follow it unless a topic has its own Version ID.' : 'Only universities mapped to this version see the topic. Every version = as its course.');
+          dr.set(h('form', { style: 'display:flex;flex-direction:column;gap:14px', onsubmit: function (e) {
+            e.preventDefault();
+            api('PUT', '/api/admin/content/versions/' + kind + '/' + encodeURIComponent(id), { versions: vf.value() }).then(function () { dr.close(); toast('Version ID saved. Students see the change after reloading.'); refresh(); }, fail);
+          } }, header('~/admin/courses/version', 'Version ID', title), vf.node,
+            h('div', { class: 'row' }, h('button', { class: 'btn pri', type: 'submit' }, 'Save'), h('button', { class: 'btn', type: 'button', onclick: function () { dr.close(); } }, 'Cancel'))));
+        } }, 'Version: ' + text);
       };
       var courseTools = function (c) {
         return h('div', { class: 'row', style: 'gap:6px;justify-content:flex-end' },
+          versionButton('courses', c.id, c.name),
           h('button', { class: 'btn sm pri', type: 'button', onclick: function () { topicForm(c.id); } }, '+ Add topic'),
           c.custom ? h('button', { class: 'btn sm', type: 'button', onclick: function () {
             var name = prompt('New name for "' + c.name + '":', c.name);
@@ -1700,7 +1771,8 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
             h('thead', null, h('tr', null, ['Unit', '1 · Watch (MP4)', '2 · Play (HTML)', '3 · Read (HTML)'].map(function (t) { return h('th', null, t); }))),
             h('tbody', null, !groups[g].length ? h('tr', null, h('td', { colspan: 4, class: 'muted' }, 'No topics yet. Students do not see this course until it has one: use "+ Add topic".')) : groups[g].map(function (l, i, list) {
               return h('tr', null,
-                h('td', null, h('b', null, l.title), h('div', { class: 'muted mono', style: 'font-size:15px' }, l.id), l.concept ? h('div', { class: 'muted', style: 'font-size:12px;line-height:1.4;margin-top:4px;max-width:260px' }, l.concept) : null, topicTools(l, list)),
+                h('td', null, h('b', null, l.title), h('div', { class: 'muted mono', style: 'font-size:15px' }, l.id), l.concept ? h('div', { class: 'muted', style: 'font-size:12px;line-height:1.4;margin-top:4px;max-width:260px' }, l.concept) : null, topicTools(l, list),
+                  V.tracks.length ? h('div', { style: 'margin-top:6px' }, versionButton('units', l.id, l.title)) : null),
                 l.steps ? cell(l, 'watch') : h('td', null, '–'), l.steps ? cell(l, 'play') : h('td', null, '–'), l.steps ? cell(l, 'read') : h('td', null, '–'));
             }))));
         }),
@@ -1721,14 +1793,17 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
 
   // ---------- practice questions added by admins (MCQ and coding, per course and topic)
   VIEWS.practiceq = function () {
-    var F = CACHE.pq = CACHE.pq || { course: '', topic: '', kind: '', status: 'live' };
+    var F = CACHE.pq = CACHE.pq || { course: '', topic: '', kind: '', status: 'live', version: '' };
     return api('GET', '/api/admin/practice-questions').then(function (d) {
-      var C = d.courses, topics = {};
+      var C = d.courses, topics = {}, VT = withUniversities(d.versions, d.universities);
+      var vOf = function (r) { return ((r.data && r.data.versions) || []).filter(function (id) { return VT.some(function (t) { return t.id === id; }); }); };
+      // Version filter: '' = all; '*' = questions with no Version ID (every version); an id = the questions that version sees
+      var vMatch = function (r) { var l = vOf(r); return !F.version || (F.version === '*' ? !l.length : !l.length || l.indexOf(F.version) >= 0); };
       d.rows.forEach(function (r) { (topics[r.course] = topics[r.course] || {})[r.topic] = 1; });
       var allTopics = Object.keys(topics).reduce(function (a, c) { return a.concat(Object.keys(topics[c])); }, []).filter(function (t, i, a) { return a.indexOf(t) === i; }).sort();
       var rows = d.rows.filter(function (r) {
         var st = r.archived ? 'deleted' : r.draft ? 'draft' : r.inSprint ? 'sprint' : 'live';
-        return (!F.course || r.course === F.course) && (!F.topic || r.topic === F.topic) && (!F.kind || r.kind === F.kind) && st === (F.status || 'live');
+        return (!F.course || r.course === F.course) && (!F.topic || r.topic === F.topic) && (!F.kind || r.kind === F.kind) && vMatch(r) && st === (F.status || 'live');
       });
       var set = function (k, v) { F[k] = v; refresh(); };
       var topicList = h('datalist', { id: 'pq-topics' }, allTopics.map(function (t) { return h('option', { value: t }); }));
@@ -1736,6 +1811,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         var dr = drawer(), D = (r && r.data) || {};
         var course = h('select', null, Object.keys(C).map(function (k) { return h('option', { value: k, selected: (r ? r.course : F.course || 'pf') === k ? true : null }, C[k]); }));
         var topic = h('input', { type: 'text', list: 'pq-topics', maxlength: 120, value: r ? r.topic : F.topic || '', placeholder: 'e.g. Logical Operators', required: true });
+        var vf = versionField(VT, r ? vOf(r) : [], 'Only universities mapped to this version see the question in Practice (if they also see its Learn topic).');
         var body, collect;
         if (kind === 'mcq') {
           var q = h('textarea', { rows: 3, maxlength: 2000, placeholder: 'The question' }, D.q || '');
@@ -1781,7 +1857,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         }
         dr.set(h('form', { style: 'display:flex;flex-direction:column;gap:14px', onsubmit: function (e) {
           e.preventDefault();
-          var payload = Object.assign({ kind: kind, course: course.value, topic: topic.value }, collect());
+          var payload = Object.assign({ kind: kind, course: course.value, topic: topic.value, versions: vf.value() }, collect());
           (r ? api('PUT', '/api/admin/practice-questions/' + r.id, payload) : api('POST', '/api/admin/practice-questions', payload)).then(function () {
             dr.close(); F.course = payload.course; F.topic = payload.topic.trim(); toast(r ? 'Question updated.' : 'Question added. Students see it in Practice after reloading.'); refresh();
           }, fail);
@@ -1789,6 +1865,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
           header('~/admin/practice-questions', (r ? 'Edit ' : 'Add ') + (kind === 'mcq' ? 'MCQ' : 'coding question'), kind === 'mcq' ? 'Shown in Practice → the course → the topic, after the existing questions.' : 'Shown in Practice → the topic → Coding, and opens in the code editor.'),
           topicList,
           h('div', { class: 'grid g2' }, h('div', { class: 'field' }, h('label', null, 'Course'), course), h('div', { class: 'field' }, h('label', null, 'Topic'), topic)),
+          vf.node,
           body,
           h('div', { class: 'row' }, h('button', { class: 'btn pri', type: 'submit' }, r ? 'Save' : 'Add question'), h('button', { class: 'btn', type: 'button', onclick: function () { dr.close(); } }, 'Cancel'))));
       };
@@ -1796,6 +1873,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
       // drafts (hidden from students until finished with Edit).
       var importJson = function () {
         var dr = drawer(), files = [], drafts = h('input', { type: 'checkbox', checked: true });
+        var ivf = versionField(VT, [], 'Given to every question in these files (importing again sets it again).');
         var out = h('div', { style: 'display:flex;flex-direction:column;gap:12px' });
         var pick = h('input', { type: 'file', accept: '.json,application/json', multiple: true, onchange: function () {
           var list = Array.prototype.slice.call(pick.files);
@@ -1805,7 +1883,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         var run = function (dry) {
           if (!files.length) return toast('Choose at least one JSON file.', true);
           out.replaceChildren(h('div', { class: 'muted' }, dry ? 'Reading…' : 'Importing…'));
-          api('POST', '/api/admin/practice-questions/import', { files: files, dry: dry, drafts: drafts.checked }).then(function (r) {
+          api('POST', '/api/admin/practice-questions/import', { files: files, dry: dry, drafts: drafts.checked, versions: ivf.value() }).then(function (r) {
             if (!dry) { dr.close(); toast('Imported: ' + r.summary.add + ' added, ' + r.summary.update + ' updated. Drafts stay hidden until you finish them with Edit.'); F.status = 'live'; refresh(); return; }
             var S = r.summary, byFile = {};
             r.items.forEach(function (i) { (byFile[i.file] = byFile[i.file] || []).push(i); });
@@ -1834,7 +1912,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         };
         dr.set(h('div', { style: 'display:flex;flex-direction:column;gap:14px' },
           header('~/admin/practice-questions/import', 'Import questions from JSON', 'Choose one or more content files (one per session: track, session, mcq_practice, coding_practice). The course comes from "track" and the topic from "session". Importing a file again updates its questions instead of adding them twice.'),
-          pick, h('label', { class: 'row', style: 'gap:6px;justify-content:flex-start' }, drafts, 'Bring in incomplete questions as drafts (hidden until finished)'),
+          pick, h('label', { class: 'row', style: 'gap:6px;justify-content:flex-start' }, drafts, 'Bring in incomplete questions as drafts (hidden until finished)'), ivf.node,
           h('button', { class: 'btn', type: 'button', style: 'align-self:flex-start', onclick: function () { run(true); } }, 'Preview again'), out));
       };
       var archive = function (r, on) {
@@ -1854,6 +1932,8 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
         h('div', { class: 'toolbar' },
           h('select', { onchange: function (e) { set('course', e.target.value); } }, [['', 'All courses']].concat(Object.keys(C).map(function (k) { return [k, C[k]]; })).map(function (o) { return h('option', { value: o[0], selected: F.course === o[0] ? true : null }, o[1]); })),
           h('select', { onchange: function (e) { set('topic', e.target.value); } }, [['', 'All topics']].concat(allTopics.map(function (t) { return [t, t]; })).map(function (o) { return h('option', { value: o[0], selected: F.topic === o[0] ? true : null }, o[1]); })),
+          VT.length ? h('select', { onchange: function (e) { set('version', e.target.value); } }, [['', 'All versions'], ['*', 'No Version ID (every version)']].concat(VT.map(function (t) { return [t.id, 'Seen by ' + t.name]; }))
+            .map(function (o) { return h('option', { value: o[0], selected: (F.version || '') === o[0] ? true : null }, o[1]); })) : null,
           h('select', { onchange: function (e) { set('kind', e.target.value); } }, [['', 'MCQ and coding'], ['mcq', 'MCQ'], ['code', 'Coding']].map(function (o) { return h('option', { value: o[0], selected: F.kind === o[0] ? true : null }, o[1]); })),
           h('select', { onchange: function (e) { set('status', e.target.value); } }, [['live', 'Live (students see them)'], ['sprint', 'In a Sprint test (hidden from Practice)'], ['draft', 'Drafts (incomplete, hidden)'], ['deleted', 'Deleted']].map(function (o) { return h('option', { value: o[0], selected: (F.status || 'live') === o[0] ? true : null }, o[1] + ' · ' + d.rows.filter(function (r) { return (r.archived ? 'deleted' : r.draft ? 'draft' : 'live') === o[0]; }).length); })),
           h('span', { class: 'grow' }), pill(rows.length + ' question' + (rows.length === 1 ? '' : 's'), ''),
@@ -1866,7 +1946,7 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
           h('thead', null, h('tr', null, ['Type', 'Course · Topic', 'Question', 'Added', ''].map(function (t) { return h('th', null, t); }))),
           h('tbody', null, rows.length ? rows.map(function (r) {
             return h('tr', null, h('td', null, pill(r.kind === 'mcq' ? 'MCQ' : 'Coding', r.kind === 'mcq' ? 'info' : 'ok')),
-              h('td', null, h('b', null, C[r.course] || r.course), h('div', { class: 'muted' }, r.topic)),
+              h('td', null, h('b', null, C[r.course] || r.course), h('div', { class: 'muted' }, r.topic), VT.length ? h('div', { style: 'margin-top:4px' }, pill('Version: ' + versionLabel(VT, vOf(r)), vOf(r).length ? 'info' : '')) : null),
               h('td', { style: 'max-width:560px;line-height:1.45' }, preview(r)),
               h('td', { class: 'muted', style: 'white-space:nowrap' }, dt(r.createdAt), h('div', null, r.by || '')),
               h('td', null, h('div', { class: 'row', style: 'gap:6px' }, r.archived ? h('button', { class: 'btn sm', type: 'button', onclick: function () { archive(r, false); } }, 'Restore')
@@ -2066,6 +2146,112 @@ pre.code{margin:0;padding:12px 14px;background:var(--well);border-radius:10px;wh
           h('div', { class: 'note' }, 'A student who starts late still has to finish by the closing time. Unsubmitted attempts are auto-submitted from their last autosave when time runs out. ' +
             'Questions come from the portal HTML: after changing them, run "npm run build:portal" on the server. There are currently ' + d.questions + ' questions. Marks: MCQ ' + d.marks.mcq + ', coding ' + d.marks.code + ' (partial by tests passed), written ' + d.marks.text + ' (panel).'),
           ro ? null : h('div', { class: 'row' }, h('button', { class: 'btn pri', type: 'submit' }, 'Save settings'))));
+    });
+  };
+
+  // ---------- University versions (server: tracks.js). Universities take different assessments after the Sprint (a
+  // Skill Assessment, a Module Quiz, …): each university gets a version, each version sees its own topics (Practice
+  // follows Learn) and can have its own Sprint test, the set of the Sprint ID "<sprint id>--<version>".
+  VIEWS.versions = function () {
+    return api('GET', '/api/admin/tracks').then(function (d) {
+      var ro = !isSuper();
+      var st = JSON.parse(JSON.stringify(d.config)); // edited here, saved with "Save versions"
+      var dirty = false;
+      var wrap = h('div', { style: 'display:flex;flex-direction:column;gap:16px' });
+      var touch = function () { dirty = true; render(); };
+      var nameOf = function (id) { var t = st.tracks.filter(function (x) { return x.id === id; })[0]; return t ? t.name : id; };
+      var versionPick = function (value, onPick, emptyLabel) {
+        return h('select', { disabled: ro || null, onchange: function () { onPick(this.value); } },
+          h('option', { value: '', selected: !value ? true : null }, emptyLabel),
+          st.tracks.map(function (t) { return h('option', { value: t.id, selected: t.id === value ? true : null }, t.name); }));
+      };
+      // who sees a topic or course: ticked versions only; nothing ticked = every version
+      var whoSees = function (map, id) {
+        var list = map[id] || [];
+        return h('div', { class: 'row', style: 'gap:12px;flex-wrap:wrap' }, st.tracks.map(function (t) {
+          var cb = h('input', { type: 'checkbox', checked: list.indexOf(t.id) >= 0, disabled: ro || null, onchange: function () {
+            var l = (map[id] || []).filter(function (x) { return x !== t.id; });
+            if (this.checked) l.push(t.id);
+            if (l.length) map[id] = l; else delete map[id];
+            touch();
+          } });
+          return h('label', { class: 'row', style: 'gap:6px' }, cb, t.name);
+        }));
+      };
+      var save = function () {
+        api('PUT', '/api/admin/tracks', st).then(function () { dirty = false; toast('Versions saved. Students see the change within a minute.'); refresh(); }, fail);
+      };
+      function render() {
+        var counts = {}; d.universities.forEach(function (u) { var t = st.universities[u.name] || ''; counts[t] = (counts[t] || 0) + u.active; });
+        var byCourse = {};
+        d.units.forEach(function (u) { (byCourse[u.course] = byCourse[u.course] || []).push(u); });
+        var preview = h('select', { onchange: function () {
+          api('POST', '/api/admin/preview-track', { track: this.value }).then(function (r) { d.previewTrack = r.previewTrack; toast(r.previewTrack ? 'Your portal preview now shows the ' + nameOf(r.previewTrack) + ' version.' : 'Your portal preview shows everything again.'); }, fail);
+        } }, h('option', { value: '' }, 'Everything (no version)'), d.config.tracks.map(function (t) { return h('option', { value: t.id, selected: t.id === d.previewTrack ? true : null }, t.name); }));
+        wrap.replaceChildren(
+          header('~/admin/versions', 'University versions', 'Universities take different assessments after the Sprint, such as a Skill Assessment or a Module Quiz. Give each university a version: its students see only that version\'s topics in Learn and Practice, and take that version\'s Sprint test. A university without a version sees the full portal and the main test.',
+            ro ? null : [h('button', { class: 'btn pri', disabled: !dirty || null, onclick: save }, dirty ? 'Save versions' : 'Saved')]),
+          ro ? h('div', { class: 'note' }, 'Read-only. Only a super admin can change versions.') : '', // replaceChildren prints null as "null"
+          dirty ? h('div', { class: 'note warn' }, 'Unsaved changes. Students see the versions only after you press Save versions.') : '',
+
+          h('div', { class: 'card' }, h('h2', null, 'Versions'),
+            h('p', { class: 'soft', style: 'margin:0 0 10px' }, 'The assessments your universities take. The short id is part of the version\'s Sprint ID and cannot change once saved.'),
+            h('table', null, h('thead', null, h('tr', null, ['Name', 'Id', 'Students', ''].map(function (t) { return h('th', null, t); }))),
+              h('tbody', null, st.tracks.map(function (t, i) {
+                var saved = d.config.tracks.some(function (x) { return x.id === t.id; });
+                return h('tr', null,
+                  h('td', null, h('input', { type: 'text', value: t.name, disabled: ro || null, maxlength: 60, oninput: function () { t.name = this.value; if (!dirty) touch(); }, onchange: render })),
+                  h('td', { class: 'mono' }, saved ? t.id : h('input', { type: 'text', value: t.id, disabled: ro || null, maxlength: 8, style: 'width:90px', placeholder: 'e.g. mq', oninput: function () { t.id = this.value.toLowerCase().replace(/[^a-z0-9]/g, ''); }, onchange: render })),
+                  h('td', null, String(counts[t.id] || 0)),
+                  h('td', null, ro ? null : h('button', { class: 'btn sm bad', onclick: function () {
+                    if (!confirm('Remove the version "' + t.name + '"? Its universities get the full portal and the main test; its topics become visible to everyone.')) return;
+                    st.tracks.splice(i, 1);
+                    Object.keys(st.universities).forEach(function (u) { if (st.universities[u] === t.id) delete st.universities[u]; });
+                    [st.units, st.courses].forEach(function (m) { Object.keys(m).forEach(function (k) { m[k] = m[k].filter(function (x) { return x !== t.id; }); if (!m[k].length) delete m[k]; }); });
+                    touch();
+                  } }, 'Remove')));
+              }))),
+            ro ? null : h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'btn sm', onclick: function () {
+              var n = 1; while (st.tracks.some(function (t) { return t.id === 'v' + n; })) n++;
+              st.tracks.push({ id: 'v' + n, name: 'New version' }); touch();
+            } }, '+ Add version'))),
+
+          h('div', { class: 'card' }, h('h2', null, 'Universities'),
+            h('p', { class: 'soft', style: 'margin:0 0 10px' }, (counts[''] || 0) + ' active students have no version (full portal). ' + st.tracks.map(function (t) { return nameOf(t.id) + ': ' + (counts[t.id] || 0); }).join(' · ')),
+            d.universities.length ? h('table', null, h('thead', null, h('tr', null, ['University', 'Active students', 'Version'].map(function (t) { return h('th', null, t); }))),
+              h('tbody', null, d.universities.map(function (u) {
+                return h('tr', null, h('td', null, u.name, u.missing ? h('div', { class: 'muted' }, 'not in the master list now') : null), h('td', null, String(u.active)),
+                  h('td', null, versionPick(st.universities[u.name] || '', function (v) { if (v) st.universities[u.name] = v; else delete st.universities[u.name]; touch(); }, 'Full portal (no version)')));
+              }))) : h('p', { class: 'muted' }, 'No universities in the master list yet (Master data).')),
+
+          h('div', { class: 'card' }, h('h2', null, 'Topics'),
+            h('p', { class: 'soft', style: 'margin:0 0 10px' }, 'Tick the versions that see a course or topic. Nothing ticked = every version. A topic\'s own ticks win over its course\'s. Practice questions follow their Learn topic.'),
+            h('table', null, h('thead', null, h('tr', null, ['Course / topic', 'Seen by'].map(function (t) { return h('th', null, t); }))),
+              h('tbody', null, d.courses.filter(function (c) { return byCourse[c.id]; }).map(function (c) {
+                return [h('tr', null, h('td', null, h('b', null, c.name)), h('td', null, whoSees(st.courses, c.id), !(st.courses[c.id] || []).length ? h('div', { class: 'muted', style: 'font-size:12px' }, 'every version') : null))]
+                  .concat(byCourse[c.id].map(function (u) {
+                    var own = (st.units[u.id] || []).length, fromCourse = (st.courses[c.id] || []).length;
+                    return h('tr', null, h('td', { style: 'padding-left:28px' }, u.title),
+                      h('td', null, whoSees(st.units, u.id), h('div', { class: 'muted', style: 'font-size:12px' },
+                        own ? 'its own setting' : fromCourse ? 'as the course: ' + st.courses[c.id].map(nameOf).join(', ') : 'every version')));
+                  }));
+              })))),
+
+          h('div', { class: 'card' }, h('h2', null, 'Sprint test · ' + d.sprint.id),
+            h('p', { class: 'soft', style: 'margin:0 0 10px' }, 'A version takes its own question set when Sprint questions has one for its Sprint ID; otherwise it takes the main test. Leaderboards stay per university. A student who already started keeps the test they started.'),
+            h('table', null, h('thead', null, h('tr', null, ['Version', 'Sprint ID', 'Test', ''].map(function (t) { return h('th', null, t); }))),
+              h('tbody', null, d.sprint.versions.map(function (v) {
+                return h('tr', null, h('td', null, nameOf(v.track)), h('td', { class: 'mono' }, v.sprintId),
+                  h('td', null, v.ownSet ? pill('own set' + (v.questions ? ' · ' + v.questions + ' questions' : ''), 'ok') : pill('main test')),
+                  h('td', null, h('button', { class: 'btn sm', onclick: function () { CACHE.questions.sprint = v.sprintId; go('questions'); } }, v.ownSet ? 'Open questions' : 'Make its questions')));
+              }))),
+            dirty ? h('p', { class: 'muted', style: 'margin:8px 0 0' }, 'New versions appear here after saving.') : null),
+
+          h('div', { class: 'card row', style: 'justify-content:space-between' },
+            h('div', null, h('b', null, 'Preview the portal as'), h('div', { class: 'muted', style: 'font-size:13px' }, 'Only your own preview changes (Open student portal). Uses the saved versions.')), preview));
+      }
+      render();
+      return wrap;
     });
   };
 

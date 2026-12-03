@@ -7,9 +7,16 @@ import { config } from './config.js';
 import { packUnits } from './media.js';
 import { stepsDoneByUnit, istDay } from './analytics.js';
 import { leaderboard, studentUniversity } from './sprint.js';
+import { getTracks, trackOf, filterUnits } from './tracks.js';
 
 const STEPS = 3; // Watch → Play → Read
 const unitIds = () => (packUnits().units || []).map((u) => u.id).filter(Boolean);
+// The topics a university's students see: all, or those of its version (tracks.js). A university has one version,
+// so its cohort and each of its students count the same topics.
+const unitIdsFor = async (university) => {
+  const cfg = await getTracks(), t = trackOf(cfg, university);
+  return t ? filterUnits(cfg, packUnits().units, t).map((u) => u.id).filter(Boolean) : unitIds();
+};
 const doneSteps = (data, ids) => { const d = stepsDoneByUnit(data); return ids.reduce((n, id) => n + (d[id] ? d[id].size : 0), 0); };
 const pctOf = (done, total) => (total ? Math.min(100, Math.round((done / total) * 100)) : 0);
 // Real students only on the live site (test accounts never shape the cohort there); locally they make the track testable.
@@ -19,7 +26,7 @@ const COHORT = `m.active = 1${config.isLive ? " AND m.batch <> 'TEST'" : ''}`;
 async function cohort(university) {
   const key = 'journey:cohort:v1:' + (university == null ? '*' : university);
   return kv.cached(key, 60, async () => {
-    const ids = unitIds(), total = ids.length * STEPS;
+    const ids = await unitIdsFor(university), total = ids.length * STEPS;
     const U = university == null ? '' : ' AND m.university = ?', args = university == null ? [] : [university];
     const [cnt, rows] = await Promise.all([
       one(`SELECT COUNT(*) AS n FROM students_master m WHERE ${COHORT}${U}`, ...args),
@@ -74,8 +81,9 @@ export const BADGES = [
 
 export async function journey(who) {
   if (who.kind !== 'student') return demo();
-  const roll = who.roll_no, ids = unitIds(), total = ids.length * STEPS;
+  const roll = who.roll_no;
   const university = await studentUniversity(roll);
+  const ids = await unitIdsFor(university), total = ids.length * STEPS;
   const [prog, co, days, attempts] = await Promise.all([
     one('SELECT data FROM progress WHERE roll_no = ?', roll),
     cohort(university || null),

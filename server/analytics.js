@@ -79,14 +79,29 @@ export function stepsDoneByUnit(progressData) {
   }
   const byCourse = {};
   for (const u of unitList()) (byCourse[u.course] = byCourse[u.course] || []).push(u);
+  // The portal saves its own layout with the progress (cv: "<course>:<lesson ids>|…;…"). Students of a university
+  // version see only some topics (tracks.js), so their positions are read from that layout, not from the full list.
+  const own = layoutOf(d.cv);
   for (const k of Object.keys(sd)) {
     if (!sd[k]) continue;
     const m = /^([a-z]+)-(\d+)-(\d+):(watch|play|read)$/.exec(k);
     if (!m) continue;
-    const u = (byCourse[m[1]] || [])[Number(m[2])];
-    if (u) (out[u.id] = out[u.id] || new Set()).add(m[4]);
+    const id = own ? own[m[1] + '-' + m[2] + '-' + m[3]] : ((byCourse[m[1]] || [])[Number(m[2])] || {}).id;
+    if (id) (out[id] = out[id] || new Set()).add(m[4]);
   }
   return out;
+}
+// "pf:a,b|c;genai:d" → { 'pf-0-0': 'a', 'pf-0-1': 'b', 'pf-1-0': 'c', 'genai-0-0': 'd' } (lesson id = unit id)
+function layoutOf(cv) {
+  if (!cv || typeof cv !== 'string') return null;
+  const m = {};
+  for (const seg of cv.split(';')) {
+    const k = seg.indexOf(':');
+    if (k < 0) continue;
+    const c = seg.slice(0, k);
+    seg.slice(k + 1).split('|').forEach((mods, mi) => mods.split(',').forEach((lid, li) => { if (lid) m[c + '-' + mi + '-' + li] = lid; }));
+  }
+  return Object.keys(m).length ? m : null;
 }
 // Real students only: TEST-batch accounts (scripts/test-accounts.js, seed-test) are never counted in analytics.
 const STUDENTS_WHERE = "m.active = 1 AND m.batch <> 'TEST'";
@@ -280,7 +295,7 @@ export async function recordStepEvents(roll, oldData, newData) {
   const oldDone = (parseJSON(oldData, {}) || {}).stepDone || {}, nowDone = (newData && newData.stepDone) || {};
   const fresh = Object.keys(nowDone).filter((k) => nowDone[k] && !oldDone[k]);
   if (!fresh.length) return 0;
-  const byUnit = stepsDoneByUnit(JSON.stringify({ stepDone: Object.fromEntries(fresh.map((k) => [k, true])) }));
+  const byUnit = stepsDoneByUnit(JSON.stringify({ stepDone: Object.fromEntries(fresh.map((k) => [k, true])), cv: newData && newData.cv }));
   const at = Date.now();
   let n = 0;
   for (const [unit, steps] of Object.entries(byUnit)) {

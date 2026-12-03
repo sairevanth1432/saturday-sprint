@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { maskRoll, photoToken } from './security.js';
 import { universityOf } from './universities.js';
 import { reportError } from './alerts.js';
+import { getTracks, tracksInUse, trackOf, trackName, variantId, sprintIdsOf, isVersionOf, previewTrack } from './tracks.js';
 
 // Marks per question type. MCQ: 1 each. Coding: partial credit by hidden tests passed.
 // Written problems ("reviewed by panel"): awarded by an admin, 0..MARKS.text each.
@@ -39,7 +40,7 @@ export function builtinQuestions(sprintId) {
 
 // Questions of one Sprint: the set made in Admin → Sprint questions, or the built-in set when there is none.
 // Answers are stored by position, so a set is locked once a student has started that Sprint (questions.js).
-const qCache = new Map();
+const qCache = new Map(), ownSet = new Map(); // ownSet: hasOwnSet below
 const Q_CACHE_MS = 5000;
 export const rowToQuestion = (r) => {
   const q = { id: Number(r.id), course: r.course, unit: r.unit_id || '', type: 'mcq', q: r.q, o: parseJSON(r.options, []), c: Number(r.correct) };
@@ -56,7 +57,7 @@ export async function getQuestions(sprintId) {
   qCache.set(sprintId, { at: Date.now(), v });
   return v;
 }
-export function clearQuestionCache(sprintId) { if (sprintId) qCache.delete(sprintId); else qCache.clear(); }
+export function clearQuestionCache(sprintId) { if (sprintId) { qCache.delete(sprintId); ownSet.delete(sprintId); } else { qCache.clear(); ownSet.clear(); } }
 
 export async function publicQuestions(sprintId) {
   return (await getQuestions(sprintId)).map((q) => {
@@ -126,11 +127,46 @@ const attemptKey = (who) => (who.kind === 'admin' ? ADMIN_PREFIX + who.id : who.
 // Admins test the Sprint at any time (admin preview: opens any time, full timer, never ranked). A super admin can
 // preview another Sprint's question set (Admin → Sprint questions → Test this Sprint); students always get the
 // current Sprint.
-export async function sprintFor(who) {
+// University versions (tracks.js): a student whose university has a version takes that version's question set, the
+// Sprint ID "<sprint id>--<version>", when an admin made one; otherwise the main set. An attempt already started on
+// any version of the current Sprint stays the student's version, so changing the settings mid-Sprint never gives a
+// second attempt. An admin previewing the portal as a version (Admin → University versions) gets its set too.
+export async function sprintFor(who, { fresh = false } = {}) {
   const s = await getSprint();
-  if (!who || who.kind !== 'admin') return s;
+  if (!who) return s;
+  if (who.kind === 'student') return studentVersion(s, who.roll_no, fresh);
+  if (who.kind !== 'admin') return s;
   const p = await getSetting('preview_sprint:' + who.id, null);
-  return p && p !== s.id ? { ...s, id: p, previewOf: p } : s;
+  if (p && p !== s.id) return { ...s, id: p, previewOf: p };
+  const t = await previewTrack(who.id);
+  if (!t) return s;
+  const cfg = await getTracks(), vid = variantId(s.id, t);
+  return (await hasOwnSet(vid)) ? { ...s, id: vid, baseId: s.id, track: t, trackName: trackName(cfg, t) } : { ...s, track: t, trackName: trackName(cfg, t) };
+}
+const versionKey = (base, roll) => 'sv:v1:' + base + '|' + roll;
+async function studentVersion(s, roll, fresh) {
+  const cfg = await getTracks();
+  if (!tracksInUse(cfg)) return s;
+  const ids = sprintIdsOf(s.id, cfg);
+  // the version of an attempt already started (cached; startAttempt clears it)
+  const findStarted = async () => ((await one(`SELECT sprint_id FROM attempts WHERE roll_no = ? AND sprint_id IN (${ids.map(() => '?').join(', ')}) ORDER BY started_at LIMIT 1`,
+    roll, ...ids)) || {}).sprint_id || '';
+  const started = fresh ? await findStarted() : await kv.cached(versionKey(s.id, roll), 20, findStarted, { localMs: 10000 });
+  const track = started && started !== s.id ? started.slice(s.id.length + 2) : trackOf(cfg, await studentUniversity(roll));
+  const id = started || (track && (await hasOwnSet(variantId(s.id, track))) ? variantId(s.id, track) : s.id);
+  const out = { ...s, track: track || '', trackName: trackName(cfg, track) };
+  return id === s.id ? out : { ...out, id, baseId: s.id };
+}
+// True when a Sprint ID has its own question set: made in Admin → Sprint questions, or content/sprint-sets/<id>.json.
+// (getQuestions falls back to the portal's built-in set, so it cannot tell.)
+export async function hasOwnSet(sprintId) {
+  const hit = ownSet.get(sprintId);
+  if (hit && Date.now() - hit.at < Q_CACHE_MS) return hit.v;
+  const f = path.join(path.dirname(config.sprintTestFile), 'sprint-sets', String(sprintId).replace(/[^A-Za-z0-9._-]/g, '') + '.json');
+  const v = fs.existsSync(f) || !!(await one('SELECT 1 AS x FROM sprint_questions WHERE sprint_id = ? LIMIT 1', sprintId));
+  if (ownSet.size > 500) ownSet.clear();
+  ownSet.set(sprintId, { at: Date.now(), v });
+  return v;
 }
 export async function setPreviewSprint(who, sprintId) {
   const cur = await getSprint();
@@ -223,7 +259,7 @@ export class SprintError extends Error {
 }
 
 export async function startAttempt(who) {
-  const sprint = await sprintFor(who), now = Date.now();
+  const sprint = await sprintFor(who, { fresh: true }), now = Date.now();
   const existing = await getAttempt(who, sprint);
   if (who.kind === 'admin') {
     if (existing && existing.status === 'submitted') { await run('DELETE FROM attempt_events WHERE attempt_id = ?', existing.id); await run('DELETE FROM attempts WHERE id = ?', existing.id); await forgetAttempt(existing); }
@@ -238,6 +274,7 @@ export async function startAttempt(who) {
   await run(`INSERT INTO attempts (sprint_id, roll_no, status, started_at, deadline_at, draft, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (sprint_id, roll_no) DO NOTHING`, sprint.id, attemptKey(who), 'running', now, deadline, '{}', now);
   await extendSweep(deadline + sprint.graceMs);
+  if (who.kind === 'student') await kv.invalidate(versionKey(sprint.baseId || sprint.id, who.roll_no)).catch(() => {});
   return getAttempt(who, sprint);
 }
 
@@ -409,7 +446,8 @@ export const RANK_RULE = 'Ranked by total score (high to low). Ties are broken b
 // In production, test students (batch TEST, see scripts/test-accounts.js) never appear on the leaderboard.
 // The current Sprint ranks the students in the list now; a past Sprint keeps everyone who took it (also students
 // deactivated since, e.g. when the master list was replaced), so earlier leaderboards do not change.
-const eligibleFor = async (sprintId) => (sprintId === (await getSprint()).id ? ELIGIBLE : ELIGIBLE_PAST);
+// Every university version of the current Sprint ("<id>--<version>") counts as current.
+const eligibleFor = async (sprintId) => (isVersionOf(sprintId, (await getSprint()).id) ? ELIGIBLE : ELIGIBLE_PAST);
 const ELIGIBLE = `a.sprint_id = ? AND a.status = 'submitted' AND m.active = 1 AND (u.status IS NULL OR u.status = 'active')` +
   (config.isLive ? ` AND m.batch <> 'TEST'` : '');
 const ELIGIBLE_PAST = ELIGIBLE.replace(' AND m.active = 1', '');
@@ -435,9 +473,9 @@ const publicRow = (r, meRoll) => ({
 
 const boardKey = (sprintId, university) => 'lb:v2:' + sprintId + '|' + (university == null ? '*' : university);
 export async function clearBoardCache() {
-  const s = await getSprint();
+  const s = await getSprint(), ids = sprintIdsOf(s.id, await getTracks());
   const unis = (await all('SELECT DISTINCT university FROM students_master')).map((r) => r.university);
-  await Promise.all([null, ...unis].map((u) => kv.invalidate(boardKey(s.id, u))));
+  await Promise.all(ids.flatMap((id) => [null, ...unis].map((u) => kv.invalidate(boardKey(id, u)))));
   myRank.clear();
 }
 
@@ -486,8 +524,10 @@ export const studentUniversity = (roll) => kv.cached('uni:' + roll, 600, async (
 
 // Students see their own university's board. Until the current Sprint has its first result, the board shows the latest
 // Sprint that has results (labelled as such), so it is never empty between Sprints. Every Sprint's results are kept.
-export async function leaderboard(meRoll, limit = 50, { sprintId = '', university = null } = {}) {
+// current: the student's version of the current Sprint (sprintFor: "<id>--<version>" for a university version).
+export async function leaderboard(meRoll, limit = 50, { sprintId = '', university = null, current = '' } = {}) {
   const sprint = await getSprint();
+  if (current && current !== sprint.id && isVersionOf(current, sprint.id)) sprint.id = current;
   const sprints = await boardSprints(university);
   let id = sprintId && sprints.some((s) => s.id === sprintId) ? sprintId : sprint.id, top = await boardTop(id, university);
   if (!sprintId && !top.participants && sprints.length && sprints[0].id !== id) {

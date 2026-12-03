@@ -1813,3 +1813,186 @@ test('practice seed: content/practice-import is imported once (MCQs and Python c
   assert.equal((await seedPractice({ force: true })).seeded, false, 'same files: nothing to do');
   assert.equal((await db.all('SELECT id FROM practice_questions')).length, n, 'no duplicates');
 });
+
+test('university versions: each university sees its version\'s topics and takes its version\'s Sprint test; attempts never move', async () => {
+  const { clearSettingCache } = db;
+  await db.setSetting('student_login_mode', 'simple');
+  const before = (await ADM('GET', '/api/admin/settings')).body.sprint;
+  const now = Date.now();
+  // a fresh Sprint ID, open now
+  const sid = 'ver-test-' + now;
+  assert.equal((await ADM('PATCH', '/api/admin/settings', { sprint_id: sid, sprint_open: new Date(now - 3600e3).toISOString(), sprint_close: new Date(now + 3600e3).toISOString() })).status, 200);
+  const studs = [['N26P02A0771', 'Ver Alard', 'ALARD - Pune'], ['N26HY03A771', 'Ver Geeta', 'Geeta University - Panipat'], ['N26HY01A771', 'Ver Sushant', 'Sushant University - Gurugram']];
+  for (const [r, n, u] of studs) await db.run("INSERT INTO students_master (roll_no, name, phone, batch, email, university, active, source, updated_at) VALUES (?, ?, '', '', '', ?, 1, 'file', ?) ON CONFLICT (roll_no) DO NOTHING", r, n, u, now);
+  const [AL, GE, SU] = studs.map(() => client());
+  for (const [c, [r, n]] of [[AL, studs[0]], [GE, studs[1]], [SU, studs[2]]]) {
+    assert.equal((await c('POST', '/api/auth/name-login', { rollNo: r, name: n })).status, 200);
+    await c('PUT', '/api/me/photo', { photo: PHOTO });
+  }
+  const unitIds = async (c) => (await c('GET', '/api/bootstrap')).body.units.units.map((u) => u.id);
+  const all6 = await unitIds(SU);
+  assert.ok(all6.includes('tp-forloop') && all6.includes('tp-genai-foundations'));
+
+  // the console: two versions by default, every university listed, nothing assigned yet → nothing changes
+  let t = (await ADM('GET', '/api/admin/tracks')).body;
+  assert.deepEqual(t.config.tracks.map((x) => x.id), ['sa', 'mq']);
+  assert.ok(t.universities.some((u) => u.name === 'ALARD - Pune' && u.track === ''));
+  assert.deepEqual(t.sprint.versions.map((v) => v.sprintId), [sid + '--sa', sid + '--mq']);
+  assert.deepEqual(await unitIds(AL), all6);
+
+  // bad settings are refused; only super admins save
+  assert.equal((await ADM('PUT', '/api/admin/tracks', { tracks: [{ id: 'BAD ID', name: 'x' }] })).status, 400);
+  assert.equal((await ADM('PUT', '/api/admin/tracks', { universities: { 'ALARD - Pune': 'nope' } })).status, 400);
+  const cfg = {
+    tracks: [{ id: 'sa', name: 'Skill Assessment' }, { id: 'mq', name: 'Module Quiz' }],
+    universities: { 'ALARD - Pune': 'sa', 'Geeta University - Panipat': 'mq' },
+    units: { 'tp-forloop': ['sa'], 'tp-strings': ['sa', 'mq'] },
+    courses: { genai: ['mq'] }
+  };
+  assert.equal((await ADM('PUT', '/api/admin/tracks', cfg)).status, 200);
+  clearSettingCache();
+  assert.ok((await db.one("SELECT 1 AS x FROM audit_log WHERE action = 'tracks.updated'")), 'audited');
+
+  // Learn (and so Practice): ALARD has the For Loop but no GenAI; Geeta the GenAI course but no For Loop; Sushant everything
+  const al = await unitIds(AL), ge = await unitIds(GE);
+  assert.ok(al.includes('tp-forloop') && al.includes('tp-strings') && al.includes('tp-nested'));
+  assert.ok(!al.some((id) => ['tp-genai-foundations', 'tp-social-workflow', 'tp-news-summarizer'].includes(id)), 'genai is Module Quiz only');
+  assert.ok(!ge.includes('tp-forloop') && ge.includes('tp-strings') && ge.includes('tp-genai-foundations'));
+  assert.deepEqual(await unitIds(SU), all6, 'no version: the full portal');
+  const bAl = (await AL('GET', '/api/bootstrap')).body;
+  assert.deepEqual(bAl.sprint.version, { id: 'sa', name: 'Skill Assessment' });
+  assert.equal((await SU('GET', '/api/bootstrap')).body.sprint.version, null);
+  assert.ok(bAl.units.replaced.includes('genai'), 'a hidden course never falls back to the original lessons');
+
+  // Sprint test: Module Quiz gets its own set; Skill Assessment has none, so it takes the main test
+  const mq = sid + '--mq';
+  for (let i = 0; i < 2; i++) assert.equal((await ADM('POST', '/api/admin/sprints/' + mq + '/questions', { course: 'genai', q: 'MQ question ' + i, options: ['A', 'B', 'C'], correct: 1 })).status, 200);
+  const sprints = (await ADM('GET', '/api/admin/sprints')).body.sprints;
+  assert.deepEqual(sprints.filter((s) => s.version).map((s) => [s.id, s.version]), [[mq, 'Module Quiz'], [sid + '--sa', 'Skill Assessment']].sort((a, b) => a[0].localeCompare(b[0])));
+  const geB = (await GE('GET', '/api/bootstrap')).body;
+  assert.equal(geB.sprint.id, mq);
+  assert.equal(geB.sprint.types.length, 2);
+  assert.equal((await AL('GET', '/api/bootstrap')).body.sprint.id, sid);
+  const st = await GE('POST', '/api/sprint/start');
+  assert.equal(st.status, 200, JSON.stringify(st.body));
+  assert.equal(st.body.attempt.questions.length, 2);
+  assert.ok(st.body.attempt.questions.every((q) => /^MQ question/.test(q.q)));
+  assert.equal((await db.one("SELECT sprint_id FROM attempts WHERE roll_no = 'N26HY03A771'")).sprint_id, mq);
+  const qs = st.body.attempt.questions;
+  const sub = await GE('POST', '/api/sprint/submit', { mcq: Object.fromEntries(qs.map((q, i) => [i, q.o.indexOf('B')])) });
+  assert.equal(sub.status, 200, JSON.stringify(sub.body));
+  assert.equal(sub.body.attempt.result.mcqRight, 2, 'graded against the version\'s answers');
+
+  // the board: Geeta students see their version of the current Sprint, ranked among Geeta only
+  const lb = (await GE('GET', '/api/leaderboard')).body;
+  assert.equal(lb.sprintId, mq);
+  assert.equal(lb.previous, false);
+  assert.deepEqual(lb.rows.map((r) => r.name), ['Ver Geeta']);
+  assert.ok(lb.sprints.some((s) => s.id === mq && s.current));
+  // admin overview counts the attempts of every version of the current Sprint
+  assert.ok(Number((await ADM('GET', '/api/admin/overview')).body.attempts.submitted) >= 1);
+  const stu = (await ADM('GET', '/api/admin/students?q=N26HY03A771')).body.rows[0];
+  assert.equal(stu.attempt_status, 'submitted');
+
+  // moving Geeta to no version mid-Sprint keeps the attempt it took (no second attempt); its topics come back
+  assert.equal((await ADM('PUT', '/api/admin/tracks', { ...cfg, universities: { 'ALARD - Pune': 'sa' } })).status, 200);
+  clearSettingCache();
+  await (await import('../kv.js')).invalidate('sv:v1:' + sid + '|N26HY03A771');
+  const ge2 = (await GE('GET', '/api/bootstrap')).body;
+  assert.equal(ge2.sprint.id, mq, 'the started version stays');
+  assert.equal(ge2.attempt.status, 'submitted');
+  assert.equal((await GE('POST', '/api/sprint/start')).status, 409);
+
+  // an admin previews the portal as a version; students are not affected
+  await ADM('POST', '/api/admin/preview', { sprintId: '' }); // a previewed Sprint ID (Sprint questions) wins over the version
+  assert.equal((await ADM('POST', '/api/admin/preview-track', { track: 'zz' })).status, 400);
+  assert.equal((await ADM('POST', '/api/admin/preview-track', { track: 'mq' })).status, 200);
+  const pv = (await ADM('GET', '/api/bootstrap')).body;
+  assert.equal(pv.sprint.id, mq);
+  assert.ok(!pv.units.units.some((u) => u.id === 'tp-forloop'));
+  assert.equal((await ADM('POST', '/api/admin/preview-track', { track: '' })).status, 200);
+  assert.equal((await ADM('GET', '/api/bootstrap')).body.units.units.length, all6.length);
+
+  // analytics read finished steps from the student's own layout, not from the full topic list
+  const { stepsDoneByUnit } = await import('../analytics.js');
+  assert.deepEqual([...(stepsDoneByUnit(JSON.stringify({ stepDone: { 'pf-0-0:watch': true }, cv: 'pf:tp-forloop|tp-strings' }))['tp-forloop'] || [])], ['watch']);
+  assert.ok(stepsDoneByUnit(JSON.stringify({ stepDone: { 'pf-0-0:watch': true } }))['tp-nested'], 'older progress without a layout: the full list');
+
+  // removing every assignment: everyone gets the full portal again
+  assert.equal((await ADM('PUT', '/api/admin/tracks', { tracks: cfg.tracks })).status, 200);
+  clearSettingCache();
+  await (await import('../kv.js')).invalidate('sv:v1:' + sid + '|N26P02A0771');
+  assert.deepEqual(await unitIds(AL), all6);
+  assert.equal((await ADM('PATCH', '/api/admin/settings', { sprint_id: before.id, sprint_open: before.open, sprint_close: before.close })).status, 200);
+});
+
+test('Version ID on content: topics, courses and Practice questions added with a Version ID are seen only by that version', async () => {
+  const { clearSettingCache } = db;
+  await db.setSetting('student_login_mode', 'simple');
+  const now = Date.now();
+  const studs = [['N26P02A0772', 'Vid Alard', 'ALARD - Pune'], ['N26HY03A772', 'Vid Geeta', 'Geeta University - Panipat'], ['N26HY01A772', 'Vid Sushant', 'Sushant University - Gurugram']];
+  for (const [r, n, u] of studs) await db.run("INSERT INTO students_master (roll_no, name, phone, batch, email, university, active, source, updated_at) VALUES (?, ?, '', '', '', ?, 1, 'file', ?) ON CONFLICT (roll_no) DO NOTHING", r, n, u, now);
+  const [SA, MQ, NONE] = studs.map(() => client());
+  for (const [c, [r, n]] of [[SA, studs[0]], [MQ, studs[1]], [NONE, studs[2]]]) {
+    assert.equal((await c('POST', '/api/auth/name-login', { rollNo: r, name: n })).status, 200);
+    await c('PUT', '/api/me/photo', { photo: PHOTO });
+  }
+  const tracks = [{ id: 'sa', name: 'Skill Assessment' }, { id: 'mq', name: 'Module Quiz' }];
+  assert.equal((await ADM('PUT', '/api/admin/tracks', { tracks, universities: { 'ALARD - Pune': 'sa', 'Geeta University - Panipat': 'mq' } })).status, 200);
+  clearSettingCache();
+  const media = (await ADM('GET', '/api/admin/media')).body;
+  assert.deepEqual(media.versions.tracks.map((t) => t.id), ['sa', 'mq']);
+  assert.equal(media.versions.universities['ALARD - Pune'], 'sa', 'the Version ID dropdown lists the universities of each version');
+  const course = media.courses[0].id;
+
+  // a topic added with Version ID mq: only Module Quiz universities (and universities without a version) see it
+  assert.equal((await ADM('POST', '/api/admin/content/units', { course, title: 'Vid Only MQ', versions: ['zz'] })).status, 400, 'unknown Version ID refused');
+  assert.ok(!(await ADM('GET', '/api/admin/media')).body.lessons.some((l) => l.title === 'Vid Only MQ'), 'nothing half-saved');
+  const u = (await ADM('POST', '/api/admin/content/units', { course, title: 'Vid Only MQ', versions: ['mq'] })).body;
+  assert.ok(u.id);
+  clearSettingCache();
+  assert.deepEqual((await ADM('GET', '/api/admin/tracks')).body.config.units[u.id], ['mq'], 'the University versions page shows the same ticks');
+  const ids = async (c) => (await c('GET', '/api/bootstrap')).body.units.units.map((x) => x.id);
+  assert.ok((await ids(MQ)).includes(u.id));
+  assert.ok(!(await ids(SA)).includes(u.id));
+  assert.ok((await ids(NONE)).includes(u.id));
+  // editing it without versions keeps them; [] = every version
+  assert.equal((await ADM('PATCH', '/api/admin/content/units/' + u.id, { title: 'Vid Only MQ' })).status, 200);
+  clearSettingCache();
+  assert.ok(!(await ids(SA)).includes(u.id));
+  assert.equal((await ADM('PATCH', '/api/admin/content/units/' + u.id, { versions: [] })).status, 200);
+  clearSettingCache();
+  assert.ok((await ids(SA)).includes(u.id));
+
+  // a built-in topic and a whole course get a Version ID through the Version button
+  assert.equal((await ADM('PUT', '/api/admin/content/versions/units/tp-forloop', { versions: ['sa'] })).status, 200);
+  assert.equal((await ADM('PUT', '/api/admin/content/versions/units/nope', { versions: ['sa'] })).status, 404);
+  const c2 = (await ADM('POST', '/api/admin/content/courses', { name: 'Vid MQ Course', versions: ['mq'] })).body;
+  const u2 = (await ADM('POST', '/api/admin/content/units', { course: c2.id, title: 'Vid Course Topic' })).body;
+  clearSettingCache();
+  assert.ok(!(await ids(MQ)).includes('tp-forloop') && (await ids(SA)).includes('tp-forloop'));
+  assert.ok((await ids(MQ)).includes(u2.id) && !(await ids(SA)).includes(u2.id), 'a topic follows its course');
+
+  // Practice: an MCQ for sa only becomes a blank slot for mq (positions kept); a coding problem for mq is left out for sa
+  const before = (await NONE('GET', '/api/bootstrap')).body.practiceExtra;
+  assert.equal((await ADM('POST', '/api/admin/practice-questions', { kind: 'mcq', course: 'pf', topic: 'For Loop', q: 'Vid SA MCQ?', o: ['a', 'b'], c: 0, versions: ['zz'] })).status, 400);
+  assert.equal((await ADM('POST', '/api/admin/practice-questions', { kind: 'mcq', course: 'pf', topic: 'For Loop', q: 'Vid SA MCQ?', o: ['a', 'b'], c: 0, versions: ['sa'] })).status, 200);
+  assert.equal((await ADM('POST', '/api/admin/practice-questions', { kind: 'code', course: 'pf', topic: 'For Loop', title: 'Vid MQ code', text: 'Print the number given.', tests: [{ input: '1', output: '1' }], versions: ['mq'] })).status, 200);
+  const rows = (await ADM('GET', '/api/admin/practice-questions')).body;
+  assert.deepEqual(rows.versions.map((t) => t.id), ['sa', 'mq']);
+  assert.equal(rows.universities['Geeta University - Panipat'], 'mq');
+  assert.deepEqual(rows.rows.find((r) => r.data.q === 'Vid SA MCQ?').data.versions, ['sa']);
+  const px = async (c) => (await c('GET', '/api/bootstrap')).body.practiceExtra;
+  const [pSa, pMq, pNone] = [await px(SA), await px(MQ), await px(NONE)];
+  assert.equal(pSa.mcq.length, before.mcq.length + 1);
+  assert.equal(pMq.mcq.length, pSa.mcq.length, 'same number of slots');
+  assert.ok(pSa.mcq.some((m) => m.q === 'Vid SA MCQ?') && !pMq.mcq.some((m) => m.q === 'Vid SA MCQ?') && pNone.mcq.some((m) => m.q === 'Vid SA MCQ?'));
+  assert.ok(pMq.code.some((x) => x.title === 'Vid MQ code') && !pSa.code.some((x) => x.title === 'Vid MQ code'));
+
+  // the Sprint questions page gets the versions for its Version dropdown
+  assert.deepEqual((await ADM('GET', '/api/admin/sprints')).body.versions.map((t) => t.id), ['sa', 'mq']);
+
+  // clean up: no versions assigned, no content ticks
+  assert.equal((await ADM('PUT', '/api/admin/tracks', { tracks })).status, 200);
+  clearSettingCache();
+});
