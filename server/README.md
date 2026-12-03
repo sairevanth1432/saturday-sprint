@@ -92,6 +92,12 @@ Universities take different assessments after the Sprint, so each one can get it
   has one (or `content/sprint-sets/<sprint id>--<version id>.json`), otherwise the main set. Results and leaderboards
   are filed under that ID; boards stay per university. A student who has started a version keeps it, even if their
   university's version changes mid-Sprint.
+- **Version ID on content**: the Version ID can also be set where content is added. *Courses & topics*: the
+  *Add course* and *Add topic / Edit* forms, and a *Version* button on every course and topic (built-in ones too).
+  *Practice questions*: the add/edit form and *Import JSON* (given to every question in the files), plus a *Version*
+  filter. *Sprint questions*: a *Version* dropdown next to the Sprint that opens `<sprint id>--<version id>`. These are
+  the same ticks as on the University versions page. A Practice question with a Version ID is shown only to that
+  version (MCQs become an empty slot for the others, so stored answers keep their positions).
 - Admins can preview the portal as a version (same page, *Preview the portal as*). Analytics read each student's finished
   steps from the layout the portal saved with them, so hidden topics never shift the numbers.
 

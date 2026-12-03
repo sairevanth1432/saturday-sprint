@@ -35,7 +35,7 @@ import { PhotoError, checkPhoto, saveStudentPhoto, studentPhoto, boardPhoto, req
 import { universityOf } from './universities.js';
 import { periodOf, latestPeriod, periodList } from './periods.js';
 import { journey } from './journey.js';
-import { TrackError, getTracks, saveTracks, trackOf, filterUnits, sprintIdsOf, variantId, previewTrack, setPreviewTrack } from './tracks.js';
+import { TrackError, getTracks, saveTracks, trackOf, filterUnits, sprintIdsOf, variantId, previewTrack, setPreviewTrack, setContentVersions, cleanVersions, visibleTo } from './tracks.js';
 import { BinError, binPut, listBin, restoreItem, purgeItem } from './recycle.js';
 import { reportError, installProcessHandlers } from './alerts.js';
 
@@ -238,6 +238,12 @@ api.get('/info', async (req, res) => {
   });
 });
 
+// Practice questions with a Version ID other than the student's: MCQs become the same blank slot archived ones use
+// (answers are stored by position), coding problems are left out. Removed versions no longer count.
+function practiceForTrack(extra, cfg, track) {
+  const ok = (x) => visibleTo(cleanVersions(cfg, x.v), track);
+  return { ...extra, mcq: (extra.mcq || []).map((x) => (ok(x) ? x : { course: '', sess: '', q: '', o: [], c: 0, why: '', xid: x.xid })), code: (extra.code || []).filter(ok) };
+}
 api.get('/bootstrap', who, async (req, res) => {
   noStore(res);
   const w = req.who, sprint = await sprintFor(w);
@@ -271,7 +277,7 @@ api.get('/bootstrap', who, async (req, res) => {
     courses: customCourses().map((c) => ({ id: c.id, name: c.name, color: c.color })),
     nextSprint: nextSprintTopics,
     likes: { counts: likeN, mine: liked },
-    practiceExtra: extra,
+    practiceExtra: tracks ? practiceForTrack(extra, tracks, sprint.track) : extra,
     integrity: clientIntegrity()
   });
 });
@@ -630,8 +636,9 @@ adm.post('/users/:roll/status', async (req, res) => {
 });
 
 // ---------- practice questions added by admins (MCQ and coding, per course and topic)
-adm.get('/practice-questions', async (req, res) => res.json({ rows: await listPractice(), courses: PRACTICE_COURSES }));
+adm.get('/practice-questions', async (req, res) => res.json({ rows: await listPractice(), courses: PRACTICE_COURSES, versions: (await getTracks()).tracks }));
 adm.post('/practice-questions', async (req, res) => {
+  await checkVersionIds((req.body || {}).versions);
   const r = await addPractice(String((req.body || {}).kind || ''), req.body || {}, req.admin.email);
   await audit(req, 'practice.question_added', String(r.id), { kind: (req.body || {}).kind, course: (req.body || {}).course, topic: (req.body || {}).topic });
   res.json(r);
@@ -640,11 +647,13 @@ adm.post('/practice-questions', async (req, res) => {
 adm.post('/practice-questions/import', async (req, res) => {
   const b = req.body || {}, files = Array.isArray(b.files) ? b.files.slice(0, 50) : [];
   if (!files.length) return res.status(400).json({ error: 'NO_FILES', message: 'Choose at least one JSON file.' });
-  const r = await importPractice(files, { dry: b.dry !== false, drafts: b.drafts !== false }, req.admin.email);
+  await checkVersionIds(b.versions);
+  const r = await importPractice(files, { dry: b.dry !== false, drafts: b.drafts !== false, versions: b.versions || [] }, req.admin.email);
   if (r.imported) await audit(req, 'practice.imported', files.map((f) => f.name).join(', ').slice(0, 300), r.summary);
   res.json(r);
 });
 adm.put('/practice-questions/:id', async (req, res) => {
+  await checkVersionIds((req.body || {}).versions);
   await updatePractice(req.params.id, req.body || {}, req.admin.email);
   await audit(req, 'practice.question_updated', req.params.id, null);
   res.json({ ok: true });
@@ -792,7 +801,7 @@ adm.post('/preview-track', async (req, res) => {
 // ---------- Sprint questions (one set per Sprint ID). Everyone can read; super admins edit.
 adm.get('/sprints', async (req, res) => {
   const mine = await sprintFor({ kind: 'admin', id: req.admin.id });
-  res.json({ sprints: await listSprints({ include: mine.previewOf }), previewSprint: mine.previewOf || null });
+  res.json({ sprints: await listSprints({ include: mine.previewOf }), previewSprint: mine.previewOf || null, versions: (await getTracks()).tracks });
 });
 // Which Sprint this super admin's portal preview shows (null = the current Sprint). Students are not affected.
 adm.post('/preview', requireSuper, async (req, res) => {
@@ -981,7 +990,8 @@ adm.get('/media', async (req, res) => {
     .concat(hiddenCustom().units.map((u) => ({ id: u.id, title: u.title, course: u.course, courseName: courseNames()[u.course] || u.course, added: true }))), courses: BUILTIN_COURSES.filter((c) => hiddenState().courses.includes(c.id)).concat(hiddenCustom().courses.map((c) => ({ id: c.id, name: c.name, added: true }))) },
     courses: builtinCourses().map((c) => ({ ...c, custom: false })).concat(customCourses().map((c) => ({ id: c.id, name: c.name, custom: true }))), storage: kind, blob: kind === 'blob', s3: kind === 's3', localUpload: kind === 'local',
     maxBytes: config.maxVideoBytes, maxHtmlBytes: maxBytesFor('play'), maxVideos: MAX_VIDEOS,
-    folder: config.isVercel ? 'server/public/learning-bytes/ (in the repository; redeploy after adding files)' : config.learningBytesDir });
+    folder: config.isVercel ? 'server/public/learning-bytes/ (in the repository; redeploy after adding files)' : config.learningBytesDir,
+    versions: await (async () => { const t = await getTracks(); return { tracks: t.tracks, units: t.units, courses: t.courses }; })() });
 });
 // S3-compatible storage (Cloudflare R2…): hand the browser a signed URL to PUT the file to directly.
 adm.post('/media/:unitId/:slot/presign', async (req, res) => {
@@ -1039,14 +1049,27 @@ adm.put('/media/:unitId/:slot/local', async (req, res) => {
   res.json({ ok: true });
 });
 // Courses and topics added by admins. A new topic starts empty: upload its Watch / Play / Read files in its row.
+// Version ID (University versions, tracks.js): an optional list of versions that see the course or topic; [] or none
+// ticked = every version. Checked before the content is saved, so a bad id never leaves half-saved content.
+async function checkVersionIds(list) {
+  if (list === undefined || list === null) return;
+  const cfg = await getTracks();
+  if (!Array.isArray(list) || cleanVersions(cfg, list).length !== new Set(list.map(String)).size) throw new TrackError('BAD_TRACKS', 'Unknown Version ID.');
+}
 adm.post('/content/courses', async (req, res) => {
-  const c = await addCourse(req.body || {}, req.admin.email);
-  await audit(req, 'content.course_added', c.id, { name: c.name });
+  const b = req.body || {};
+  await checkVersionIds(b.versions);
+  const c = await addCourse(b, req.admin.email);
+  const versions = await setContentVersions('courses', c.id, b.versions);
+  await audit(req, 'content.course_added', c.id, { name: c.name, versions });
   res.json(c);
 });
 adm.patch('/content/courses/:id', async (req, res) => {
-  await updateCourse(req.params.id, req.body || {});
-  await audit(req, 'content.course_renamed', req.params.id, { name: (req.body || {}).name });
+  const b = req.body || {};
+  await checkVersionIds(b.versions);
+  if (b.name !== undefined) await updateCourse(req.params.id, b);
+  const versions = await setContentVersions('courses', req.params.id, b.versions);
+  await audit(req, 'content.course_renamed', req.params.id, { name: b.name, versions });
   res.json({ ok: true });
 });
 adm.delete('/content/courses/:id', requireSuper, async (req, res) => {
@@ -1055,14 +1078,32 @@ adm.delete('/content/courses/:id', requireSuper, async (req, res) => {
   res.json({ ok: true });
 });
 adm.post('/content/units', async (req, res) => {
-  const u = await addUnit(req.body || {}, req.admin.email);
-  await audit(req, 'content.topic_added', u.id, { course: (req.body || {}).course, title: u.title });
+  const b = req.body || {};
+  await checkVersionIds(b.versions);
+  const u = await addUnit(b, req.admin.email);
+  const versions = await setContentVersions('units', u.id, b.versions);
+  await audit(req, 'content.topic_added', u.id, { course: b.course, title: u.title, versions });
   res.json(u);
 });
 adm.patch('/content/units/:id', async (req, res) => {
-  await updateUnit(req.params.id, req.body || {});
-  await audit(req, 'content.topic_updated', req.params.id, req.body || null);
+  const b = req.body || {};
+  await checkVersionIds(b.versions);
+  await updateUnit(req.params.id, b);
+  await setContentVersions('units', req.params.id, b.versions);
+  await audit(req, 'content.topic_updated', req.params.id, b);
   res.json({ ok: true });
+});
+// Version ID of any course or topic, built-in ones too (the version pill in Admin → Courses & topics).
+adm.put('/content/versions/:kind/:id', async (req, res) => {
+  const kind = req.params.kind === 'courses' ? 'courses' : req.params.kind === 'units' ? 'units' : '';
+  const id = String(req.params.id);
+  const known = kind === 'courses' ? Object.prototype.hasOwnProperty.call(courseNames(), id) : (packUnits().units || []).some((u) => u.id === id);
+  if (!kind || !known) return res.status(404).json({ error: 'NOT_FOUND', message: 'Unknown course or topic.' });
+  const list = (req.body || {}).versions || [];
+  await checkVersionIds(list);
+  const versions = await setContentVersions(kind, id, list);
+  await audit(req, 'content.versions_set', kind + ':' + id, { versions });
+  res.json({ ok: true, versions });
 });
 adm.post('/content/units/:id/move', async (req, res) => {
   await moveUnit(req.params.id, Number((req.body || {}).dir) || 1);

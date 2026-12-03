@@ -63,6 +63,23 @@ export async function saveTracks(raw) {
   return cfg;
 }
 
+// The Version ID ticks of one course or topic, set where the content is added (Admin → Courses & topics).
+// list undefined = leave as it is; [] = every version. Returns the saved list.
+export async function setContentVersions(kind, id, list) {
+  if (list === undefined || list === null) return undefined;
+  if (!['units', 'courses'].includes(kind)) throw new TrackError('BAD_KIND', 'Unknown content kind.');
+  if (!Array.isArray(list)) throw new TrackError('BAD_TRACKS', 'Version IDs must be a list.');
+  const cfg = await getTracks(), key = String(id || '');
+  const keep = [...new Set(list.map(String))];
+  for (const t of keep) if (!cfg.tracks.some((x) => x.id === t)) throw new TrackError('BAD_TRACKS', 'Unknown Version ID "' + t + '".');
+  if (keep.length) cfg[kind][key] = keep; else delete cfg[kind][key];
+  await saveTracks(cfg);
+  return keep;
+}
+// Version IDs stored on a Practice question: only the versions that still exist; [] = every version.
+export const cleanVersions = (cfg, list) => (Array.isArray(list) ? [...new Set(list.map(String))].filter((t) => cfg.tracks.some((x) => x.id === t)) : []);
+export const visibleTo = (list, track) => !track || !Array.isArray(list) || !list.length || list.includes(track);
+
 // True when at least one university has a version: otherwise everyone gets the full portal and nothing is looked up.
 export const tracksInUse = (cfg) => Object.keys(cfg.universities).length > 0;
 export const trackOf = (cfg, university) => (university && cfg.universities[university]) || '';

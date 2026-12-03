@@ -39,6 +39,10 @@ export class PracticeError extends Error {
 }
 const clean = (s, max) => String(s == null ? '' : s).replace(/\r\n/g, '\n').trim().slice(0, max);
 const line = (s, max) => clean(s, max).replace(/\s+/g, ' ');
+// Version ID (University versions, tracks.js): the versions that see a question; none = every version. index.js
+// checks the ids exist; here only the shape. Kept inside data, so no column is needed.
+export const versionList = (v) => [...new Set((Array.isArray(v) ? v : []).map((x) => String(x).toLowerCase().trim()).filter((x) => /^[a-z0-9]{1,8}$/.test(x)))].slice(0, 12);
+const withVersions = (data, v) => { const l = versionList(v); return l.length ? { ...data, versions: l } : data; };
 
 function checkMcq(b) {
   const course = String(b.course || ''), topic = line(b.topic, 120), q = clean(b.q, 2000), code = clean(b.code, 5000);
@@ -51,7 +55,7 @@ function checkMcq(b) {
   // case-sensitive: in code, type() and Type() are different answers
   if (new Set(o).size !== o.length) throw new PracticeError('BAD_OPTIONS', 'Two options are the same.');
   if (!Number.isInteger(c) || c < 0 || c >= o.length) throw new PracticeError('BAD_ANSWER', 'Choose the correct option.');
-  return { course, topic, data: { q, code, o, c, why } };
+  return { course, topic, data: withVersions({ q, code, o, c, why }, b.versions) };
 }
 function checkCode(b) {
   const course = String(b.course || 'pf'), topic = line(b.topic, 120), title = line(b.title, 160), text = clean(b.text, 20000);
@@ -65,7 +69,7 @@ function checkCode(b) {
   if (!tests.length || tests.length > 30) throw new PracticeError('BAD_TESTS', 'Add 1 to 30 test cases.');
   if (tests.some((t) => !t[1].trim())) throw new PracticeError('BAD_TESTS', 'Every test case needs an expected output.');
   if (!tests.some((t) => !t[2])) throw new PracticeError('BAD_TESTS', 'Make at least one test case visible (a sample).');
-  return { course, topic, data: { title, text, level, starter, tests } };
+  return { course, topic, data: withVersions({ title, text, level, starter, tests }, b.versions) };
 }
 
 const CACHE = 'practiceq:v1';
@@ -100,8 +104,8 @@ const practiceExtraRows = () => kv.cached(CACHE, 30, async () => {
     const d = parseJSON(r.data, {}) || {};
     const hide = r.archived || r.draft || usedInSprint(r, d);
     if (r.kind === 'mcq') mcq.push(hide ? { course: '', sess: '', q: '', o: [], c: 0, why: '', xid: Number(r.id) }
-      : { course: r.course, sess: r.topic, q: d.q, code: d.code || undefined, o: d.o, c: d.c, why: d.why || '', xid: Number(r.id) });
-    else if (!hide) code.push({ id: 'x' + r.id, topic: r.topic, title: d.title, level: d.level, text: d.text, starter: d.starter || '', tests: d.tests });
+      : { course: r.course, sess: r.topic, q: d.q, code: d.code || undefined, o: d.o, c: d.c, why: d.why || '', xid: Number(r.id), v: d.versions || undefined });
+    else if (!hide) code.push({ id: 'x' + r.id, topic: r.topic, title: d.title, level: d.level, text: d.text, starter: d.starter || '', tests: d.tests, v: d.versions || undefined });
   }
   return { mcq, code };
 }, { localMs: 10000 });
@@ -141,7 +145,8 @@ export async function setArchived(id, archived) {
 
 // ---------- import from content JSON files (practice-import.js)
 // dry: only report what would happen. drafts: also bring in incomplete questions as hidden drafts.
-export async function importPractice(files, { dry = true, drafts = true } = {}, by) {
+// versions: the Version IDs ticked in the import drawer, given to every imported or updated question (none = every version).
+export async function importPractice(files, { dry = true, drafts = true, versions = [] } = {}, by) {
   const r = parseImport(files);
   const usable = r.items.filter((i) => !i.skip && i.course && i.topic && PRACTICE_COURSES[i.course]);
   const existing = new Map((await all("SELECT id, src_id, archived FROM practice_questions WHERE src_id IS NOT NULL AND src_id <> ''")).map((x) => [x.src_id, x]));
@@ -164,7 +169,7 @@ export async function importPractice(files, { dry = true, drafts = true } = {}, 
   const now = Date.now();
   for (const p of plan) {
     if (p.action === 'skip') continue;
-    const data = { ...p.data, srcId: p.srcId, issues: p.complete ? [] : p.issues };
+    const data = withVersions({ ...p.data, srcId: p.srcId, issues: p.complete ? [] : p.issues }, versions);
     // importing again also brings back questions that were deleted
     if (p.action === 'update') await run('UPDATE practice_questions SET course = ?, topic = ?, data = ?, draft = ?, archived = 0, updated_at = ?, updated_by = ? WHERE id = ?', p.course, p.topic, JSON.stringify(data), p.complete ? 0 : 1, now, by || null, p.id);
     else await run('INSERT INTO practice_questions (kind, course, topic, data, archived, draft, src_id, created_at, updated_at, updated_by) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)',
